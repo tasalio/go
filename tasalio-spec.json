@@ -1,0 +1,19 @@
+{
+  "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
+  "spec": "1.0.0",
+  "lib": "tasalio-go",
+  "runtimes": [
+    "server"
+  ],
+  "capabilities": [
+    "common",
+    "server",
+    "otlp",
+    "heartbeats",
+    "config"
+  ],
+  "skipped": {
+    "the same arguments on a scope the client handed out": "Go hands out no scope object: the scope lives in context.Context and every setter is a Client method, which the case 'null in place of every argument' already runs.",
+    "a promise handed to the SDK that rejects, already handled by the caller": "Go has no promises and the SDK takes no pending work; a capture never waits on anything the caller started."
+  }
+}
