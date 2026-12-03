@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // Client sends to one Tasalio project. Build it with New or Init; every method is
@@ -22,7 +23,7 @@ type Client struct {
 	release, environment, service string
 	flushAt                       int
 	interval, timeout, shutdown   time.Duration
-	redact                        []string
+	redact                        [][]string
 	ignore                        []*regexp.Regexp
 	ignoreText                    []string
 	logger                        *slog.Logger
@@ -97,7 +98,11 @@ func New(o Options) (c *Client) {
 	c.interval = c.ms(o.FlushIntervalMs, 5000)
 	c.timeout = c.ms(o.RequestTimeoutMs, 10000)
 	c.shutdown = c.ms(o.ShutdownTimeoutMs, 2000)
-	c.redact = append([]string{"password", "passwd", "pwd", "secret", "token", "auth", "api_key", "apikey", "jwt", "bearer", "session", "sid", "cookie", "csrf", "xsrf", "credential", "card", "cvv", "ssn", "iban"}, lower(o.RedactedKeys)...)
+	for _, k := range append([]string{"password", "passwd", "pwd", "secret", "token", "auth", "authorization", "api key", "apikey", "private key", "jwt", "bearer", "session", "session id", "sessionid", "sid", "cookie", "set cookie", "csrf", "xsrf", "credential", "credentials", "card number", "cvv", "ssn", "iban"}, o.RedactedKeys...) {
+		if w := words(k); len(w) > 0 {
+			c.redact = append(c.redact, w)
+		}
+	}
 	for _, s := range o.IgnoreErrors {
 		if len(s) > 2 && s[0] == '/' && s[len(s)-1] == '/' {
 			if re, err := regexp.Compile(s[1 : len(s)-1]); err == nil {
@@ -136,13 +141,28 @@ func New(o Options) (c *Client) {
 	return c
 }
 
-func lower(list []string) []string {
-	out := make([]string, 0, len(list))
-	for _, s := range list {
-		if s != "" {
-			out = append(out, strings.ToLower(s))
+// words splits a key into lowercase words at _ - . spaces and camelCase: userToken is user token.
+func words(key string) []string {
+	var out []string
+	var cur []rune
+	rs := []rune(key)
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, strings.ToLower(string(cur)))
+			cur = nil
 		}
 	}
+	for i, r := range rs {
+		switch {
+		case r == '_' || r == '-' || r == '.' || unicode.IsSpace(r):
+			flush()
+			continue
+		case unicode.IsUpper(r) && i > 0 && (unicode.IsLower(rs[i-1]) || unicode.IsDigit(rs[i-1]) || unicode.IsUpper(rs[i-1]) && i+1 < len(rs) && unicode.IsLower(rs[i+1])):
+			flush()
+		}
+		cur = append(cur, r)
+	}
+	flush()
 	return out
 }
 

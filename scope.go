@@ -42,6 +42,7 @@ type Call struct {
 	Level            string            // captures: fatal, error, warning or info
 	Tags             map[string]string // captures
 	Context          map[string]any    // captures
+	Mechanism        string            // captures: how it was caught, such as framework; default manual
 }
 
 func one(call []Call) Call {
@@ -273,7 +274,10 @@ func (c *Client) SetContext(ctx context.Context, name string, value any) {
 		return
 	}
 	defer c.guard("SetContext")
-	v := c.clean(value, 2)
+	var v any = "[Filtered]"
+	if !c.redacted(name) {
+		v = c.clean(value, 2)
+	}
 	s := c.scope(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -28,7 +28,8 @@ func (c *Client) CaptureException(ctx context.Context, err error, call ...Call) 
 		return ""
 	}
 	defer c.guard("CaptureException")
-	return c.report(ctx, set, c.exceptions(err, callers()), "manual", false, one(call))
+	cl := one(call)
+	return c.report(ctx, set, c.exceptions(err, callers()), pick(cl.Mechanism, "manual"), false, cl)
 }
 
 // CaptureMessage sends a message as an error. Level defaults to info.
@@ -46,7 +47,7 @@ func (c *Client) CaptureMessage(ctx context.Context, msg string, call ...Call) s
 	if fr := c.frames(callers()); len(fr) > 0 {
 		ex["stack"] = fr
 	}
-	return c.report(ctx, set, []map[string]any{ex}, "manual", true, cl)
+	return c.report(ctx, set, []map[string]any{ex}, pick(cl.Mechanism, "manual"), true, cl)
 }
 
 func (c *Client) capturePanic(ctx context.Context, p any) {

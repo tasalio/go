@@ -99,11 +99,14 @@ func clip(s string, n int) string {
 	return s[:n]
 }
 
+// redacted is true when an entry's words appear as a run in the key's words.
 func (c *Client) redacted(key string) bool {
-	k := strings.ToLower(key)
+	w := words(key)
 	for _, r := range c.redact {
-		if strings.Contains(k, r) {
-			return true
+		for i := 0; i+len(r) <= len(w); i++ {
+			if slices.Equal(w[i:i+len(r)], r) {
+				return true
+			}
 		}
 	}
 	return false

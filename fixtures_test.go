@@ -259,7 +259,7 @@ func (r *run) start(sc scenario) {
 			case "traces":
 				b, _ := v.(bool)
 				o.Traces = &b
-			case "writeKey":
+			case "key", "writeKey":
 				o.Key, _ = v.(string)
 			case "tracesSampleRate", "eventSampleRate":
 				f, _ := v.(float64)
@@ -268,7 +268,7 @@ func (r *run) start(sc scenario) {
 				} else {
 					o.EventSampleRate = &f
 				}
-			case "shutdownTimeout":
+			case "shutdownTimeoutMs", "shutdownTimeout":
 				f, _ := v.(float64)
 				o.ShutdownTimeoutMs = int(f)
 			case "tracePropagationTargets", "ignoreErrors", "redactedKeys", "propagateIdentity", "denyUrls":
@@ -455,7 +455,7 @@ func (r *run) steps(ctx context.Context, steps []step) (any, error) {
 		var err error
 		var next context.Context
 		start := time.Now()
-		out, err, next = r.step(ctx, s)
+		out, next, err = r.step(ctx, s)
 		if next != nil {
 			ctx = next
 		}
@@ -484,7 +484,7 @@ func same(want, got any) bool {
 	return fmt.Sprint(want) == fmt.Sprint(got)
 }
 
-func (r *run) step(ctx context.Context, s step) (out any, err error, next context.Context) {
+func (r *run) step(ctx context.Context, s step) (out any, next context.Context, err error) {
 	c := r.client(s)
 	args := make([]any, len(s.Args))
 	for i, a := range s.Args {
@@ -499,7 +499,7 @@ func (r *run) step(ctx context.Context, s step) (out any, err error, next contex
 	case "value":
 		return arg(args, 0), nil, nil
 	case "throw":
-		return nil, errors.New(str(arg(args, 0))), nil
+		return nil, nil, errors.New(str(arg(args, 0)))
 	case "yield":
 		time.Sleep(2 * time.Millisecond)
 	case "flush":
@@ -560,26 +560,26 @@ func (r *run) step(ctx context.Context, s step) (out any, err error, next contex
 		c.AddBreadcrumb(ctx, Breadcrumb{Message: str(m["message"]), Data: anyMap(m["data"])})
 	case "withScope":
 		if s.Steps == nil {
-			return nil, c.WithScope(ctx, nil), nil
+			return nil, nil, c.WithScope(ctx, nil)
 		}
 		err = c.WithScope(ctx, nested)
-		return out, err, nil
+		return out, nil, err
 	case "enterScope":
 		if s.Steps == nil {
-			c.EnterScope(nil)
+			c.EnterScope(nil) //lint:ignore SA1012 a nil context on purpose
 			return nil, nil, nil
 		}
 		err = nested(c.EnterScope(ctx))
-		return out, err, nil
+		return out, nil, err
 	case "scopeFromRequest":
 		req := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
 		for k, v := range anyMap(anyMap(arg(args, 0))["headers"]) {
 			req.Header.Set(k, str(v))
 		}
 		if anyMap(arg(args, 0)) == nil {
-			return nil, nil, c.ScopeFromRequest(nil)
+			return nil, c.ScopeFromRequest(nil), nil
 		}
-		return nil, nil, c.ScopeFromRequest(req)
+		return nil, c.ScopeFromRequest(req), nil
 	case "parallel":
 		var wg sync.WaitGroup
 		for _, b := range s.Branches {
@@ -629,7 +629,7 @@ func (r *run) step(ctx context.Context, s step) (out any, err error, next contex
 		c.Logger().Log(ctx, level, str(arg(args, 0)), attrs...)
 	case "startSpan":
 		err = c.StartSpan(ctx, str(arg(args, 0)), nested)
-		return out, err, nil
+		return out, nil, err
 	case "repeat":
 		for i := 0; i < int(anyFloat(arg(args, 0))); i++ {
 			r.steps(ctx, s.Steps)
@@ -642,7 +642,7 @@ func (r *run) step(ctx context.Context, s step) (out any, err error, next contex
 		}
 	case "withHeartbeat":
 		err = c.WithHeartbeat(ctx, str(arg(args, 0)), nested)
-		return out, err, nil
+		return out, nil, err
 	case "checkIn":
 		c.CheckIn(ctx, str(arg(args, 0)), str(arg(args, 1)), "")
 	default:
