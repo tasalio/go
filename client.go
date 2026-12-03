@@ -38,6 +38,12 @@ type Client struct {
 
 	q         *sender
 	wake      chan struct{}
+	bg, live  context.Context // background flushes and config end when Close starts, pings when it ends
+	stopBg    context.CancelFunc
+	stopLive  context.CancelFunc
+	checkIns  chan checkIn
+	pinging   int
+	pinged    chan struct{}
 	closing   atomic.Bool
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -75,7 +81,7 @@ func New(o Options) (c *Client) {
 		c.inert = true
 		return c
 	}
-	c.key = pick(o.Key, env("TASALIO_KEY"))
+	c.key = pick(strings.TrimSpace(o.Key), env("TASALIO_KEY"))
 	if c.key == "" {
 		c.inert = true
 		c.error("key", "no key: set TASALIO_KEY or Options.Key to the project's secret key (tsl_sk_…); nothing will be sent")
@@ -113,7 +119,7 @@ func New(o Options) (c *Client) {
 	}
 	c.rt = o.Transport
 	if c.rt == nil {
-		c.rt = http.DefaultTransport
+		c.rt = ownTransport()
 	}
 	traceRate := o.TracesSampleRate
 	if traceRate == nil {
@@ -133,9 +139,22 @@ func New(o Options) (c *Client) {
 		c.base.setTag(k, v)
 	}
 	c.q = newSender(c)
+	c.bg, c.stopBg = context.WithCancel(context.Background())
+	c.live, c.stopLive = context.WithCancel(context.Background())
+	c.checkIns = make(chan checkIn, 100)
 	go c.loop()
+	go c.pings()
 	go c.loadConfig()
 	return c
+}
+
+// ownTransport keeps the SDK out of the app's connection pool and off a DefaultTransport the
+// app has wrapped, so ingest requests never become spans of their own.
+func ownTransport() http.RoundTripper {
+	if t, ok := http.DefaultTransport.(*http.Transport); ok {
+		return t.Clone()
+	}
+	return &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, MaxIdleConns: 10, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second}
 }
 
 // words splits a key into lowercase words at _ - . spaces and camelCase: userToken is user token.
@@ -214,17 +233,34 @@ func (c *Client) debug(msg string)        { c.say(slog.LevelDebug, msg, msg) }
 func (c *Client) warn(cause, msg string)  { c.say(slog.LevelWarn, cause, msg) }
 func (c *Client) error(cause, msg string) { c.say(slog.LevelError, cause, msg) }
 
-// Flush sends what is queued and waits up to timeout (0: RequestTimeoutMs). It returns
-// true when everything queued at the call was accepted.
-func (c *Client) Flush(timeout time.Duration) (ok bool) {
+// Flush sends what is queued, heartbeat pings included, and waits up to timeout
+// (0: RequestTimeoutMs). It returns true when everything queued at the call was accepted.
+func (c *Client) Flush(timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = c.timeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return c.FlushWithContext(ctx)
+}
+
+// FlushWithContext is Flush bounded by ctx instead of a timeout.
+func (c *Client) FlushWithContext(ctx context.Context) (ok bool) {
 	if c.inert {
 		return true
 	}
 	defer c.guard("Flush")
-	if timeout <= 0 {
-		timeout = c.timeout
+	return c.flush(ctxOr(ctx))
+}
+
+func (c *Client) flush(ctx context.Context) bool {
+	ok := c.q.flush(ctx)
+	select {
+	case <-c.pingsSent():
+		return ok
+	case <-ctx.Done():
+		return false
 	}
-	return c.q.flush(time.Now().Add(timeout))
 }
 
 // Close flushes within timeout (0: ShutdownTimeoutMs) and stops for good. Every call
@@ -237,12 +273,19 @@ func (c *Client) Close(timeout time.Duration) bool {
 		defer close(c.closeDone)
 		defer c.guard("Close")
 		c.closing.Store(true)
+		c.stopBg()
 		if timeout <= 0 {
 			timeout = c.shutdown
 		}
-		c.closeOK = c.q.flush(time.Now().Add(timeout))
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		c.closeOK = c.flush(ctx)
 		c.q.abandon()
+		c.stopLive()
 		close(c.closed)
+		if t, ok := c.rt.(interface{ CloseIdleConnections() }); ok && c.o.Transport == nil {
+			t.CloseIdleConnections()
+		}
 	})
 	<-c.closeDone
 	return c.closeOK
@@ -270,11 +313,15 @@ func (c *Client) poke() {
 	}
 }
 
-// Go runs fn in a goroutine and reports a panic in it before the process dies.
+// Go runs fn in a goroutine, in a fork of ctx's scope, and reports a panic in it before the process dies.
 func (c *Client) Go(ctx context.Context, fn func(context.Context)) {
 	if fn == nil {
 		c.warn("go", "Go was given no function")
 		return
+	}
+	ctx = ctxOr(ctx)
+	if s := c.scope(ctx); s != c.base {
+		ctx = context.WithValue(ctx, scopeKey{c}, s.copy(true))
 	}
 	go func() {
 		defer func() {

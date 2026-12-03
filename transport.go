@@ -37,7 +37,7 @@ type lane struct {
 type sender struct {
 	c       *Client
 	mu      sync.Mutex
-	flushMu sync.Mutex
+	gate    chan struct{}
 	lanes   []*lane
 	byCat   map[string]*lane
 	counts  map[[2]string]int
@@ -54,7 +54,7 @@ func newSender(c *Client) *sender {
 	batch := &lane{path: "/v1/batch", cats: []string{"event", "identify"}, max: 1000}
 	logs := &lane{path: "/v1/logs", cats: []string{"log"}, max: 1000}
 	spans := &lane{path: "/v1/traces", cats: []string{"span"}, max: 1000}
-	return &sender{c: c, lanes: []*lane{errs, batch, logs, spans},
+	return &sender{c: c, gate: make(chan struct{}, 1), lanes: []*lane{errs, batch, logs, spans},
 		byCat:  map[string]*lane{"error": errs, "event": batch, "identify": batch, "log": logs, "span": spans},
 		counts: map[[2]string]int{}, until: map[string]time.Time{}, strikes: map[string]int{}}
 }
@@ -133,14 +133,21 @@ func (s *sender) background(tick bool) {
 	reports := len(s.counts) > 0 && time.Since(s.lastRep) > time.Minute
 	s.mu.Unlock()
 	if s.pending() > 0 || tick && reports {
-		s.flush(time.Now().Add(s.c.shutdown))
+		ctx, cancel := context.WithTimeout(s.c.bg, s.c.shutdown)
+		defer cancel()
+		s.flush(ctx)
 	}
 }
 
-// flush answers whether every record queued at the call was accepted.
-func (s *sender) flush(deadline time.Time) bool {
-	s.flushMu.Lock()
-	defer s.flushMu.Unlock()
+// flush answers whether every record queued at the call was accepted, by the time ctx ends.
+func (s *sender) flush(ctx context.Context) bool {
+	select {
+	case s.gate <- struct{}{}:
+	case <-ctx.Done():
+		s.c.debug("flush gave up waiting for the flush before it")
+		return false
+	}
+	defer func() { <-s.gate }()
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
@@ -154,16 +161,16 @@ func (s *sender) flush(deadline time.Time) bool {
 	}
 	s.mu.Unlock()
 	if len(owed) == 0 {
-		s.sendReport(deadline)
+		s.sendReport(ctx)
 		return true
 	}
 	ok := true
 	for _, l := range s.lanes {
-		if !s.drain(l, owed, deadline) {
+		if !s.drain(ctx, l, owed) {
 			ok = false
 		}
 	}
-	s.sendReport(deadline)
+	s.sendReport(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return ok && !s.stopped
@@ -186,9 +193,9 @@ const (
 	wait
 )
 
-func (s *sender) drain(l *lane, owed map[*entry]bool, deadline time.Time) bool {
+func (s *sender) drain(ctx context.Context, l *lane, owed map[*entry]bool) bool {
 	limit, failed := l.max, false
-	for time.Now().Before(deadline) {
+	for ctx.Err() == nil {
 		s.mu.Lock()
 		if s.stopped || s.held(l.cats) {
 			s.mu.Unlock()
@@ -206,7 +213,7 @@ func (s *sender) drain(l *lane, owed map[*entry]bool, deadline time.Time) bool {
 		if len(chunk) == 0 {
 			break
 		}
-		out, bad := s.send(l, chunk, deadline)
+		out, bad := s.send(ctx, l, chunk)
 		failed = failed || bad
 		if out == wait {
 			break
@@ -344,7 +351,7 @@ func (s *sender) body(l *lane, chunk []*entry) ([]byte, map[[2]string]int) {
 	return b.Bytes(), taken
 }
 
-func (s *sender) sendReport(deadline time.Time) {
+func (s *sender) sendReport(ctx context.Context) {
 	s.mu.Lock()
 	skip := s.stopped || len(s.counts) == 0 || s.held([]string{"event", "identify"})
 	s.mu.Unlock()
@@ -352,23 +359,20 @@ func (s *sender) sendReport(deadline time.Time) {
 		return
 	}
 	body, taken := s.body(s.lanes[1], nil)
-	if status, _, _ := s.post("/v1/batch", body, deadline); status >= 200 && status < 300 {
+	if status, _, _ := s.post(ctx, "/v1/batch", body); status >= 200 && status < 300 {
 		s.commit(taken)
 	}
 }
 
-// post makes one bounded attempt. Status 0 means no answer.
-func (s *sender) post(path string, body []byte, deadline time.Time) (status int, resp map[string]any, h http.Header) {
+// post makes one attempt, bounded by RequestTimeoutMs and ctx. Status 0 means no answer.
+func (s *sender) post(ctx context.Context, path string, body []byte) (status int, resp map[string]any, h http.Header) {
 	defer func() {
 		if p := recover(); p != nil {
 			s.c.warn("transport", fmt.Sprintf("the transport panicked: %v", p))
 			status = 0
 		}
 	}()
-	if d := time.Now().Add(s.c.timeout); d.Before(deadline) {
-		deadline = d
-	}
-	ctx, cancel := context.WithDeadline(internal, deadline)
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, internalKey{}, true), s.c.timeout)
 	defer cancel()
 	header := http.Header{"Content-Type": {"application/json"}, "X-Tasalio-Key": {s.c.key}, "User-Agent": {userAgent}}
 	if len(body) > 1024 && !s.plain {
@@ -390,7 +394,7 @@ func (s *sender) post(path string, body []byte, deadline time.Time) (status int,
 		s.c.debug("send failed: " + err.Error())
 		return 0, nil, nil
 	}
-	defer res.Body.Close()
+	defer discard(res)
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<16))
 	if err != nil {
 		return 0, nil, nil
@@ -398,6 +402,12 @@ func (s *sender) post(path string, body []byte, deadline time.Time) (status int,
 	_ = json.Unmarshal(raw, &resp)
 	s.c.debug(fmt.Sprintf("%s answered %d", path, res.StatusCode))
 	return res.StatusCode, resp, res.Header
+}
+
+// discard reads what is left of a body, up to a bound, so the connection can be reused.
+func discard(res *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
+	res.Body.Close()
 }
 
 func retryAfter(h http.Header) float64 {
@@ -471,10 +481,13 @@ func decide(cats []string, status int, resp map[string]any, h http.Header) decis
 }
 
 // send delivers one chunk and acts on the answer. bad is true when a record was refused.
-func (s *sender) send(l *lane, chunk []*entry, deadline time.Time) (out outcome, bad bool) {
+func (s *sender) send(ctx context.Context, l *lane, chunk []*entry) (out outcome, bad bool) {
 	body, taken := s.body(l, chunk)
 	for attempt := 0; ; attempt++ {
-		status, resp, h := s.post(l.path, body, deadline)
+		status, resp, h := s.post(ctx, l.path, body)
+		if status == 0 && ctx.Err() != nil {
+			return wait, false
+		}
 		d := decide(l.cats, status, resp, h)
 		switch d.action {
 		case "drop":
@@ -525,9 +538,15 @@ func (s *sender) send(l *lane, chunk []*entry, deadline time.Time) (out outcome,
 			}
 			return wait, false
 		}
-		if d.wait == 0 && attempt < 2 && time.Until(deadline) > time.Second {
-			time.Sleep(time.Duration(100<<attempt+rand.IntN(100)) * time.Millisecond)
-			continue
+		if d.wait == 0 && attempt < 2 && room(ctx, time.Second) {
+			pause := time.NewTimer(time.Duration(100<<attempt+rand.IntN(100)) * time.Millisecond)
+			select {
+			case <-pause.C:
+				continue
+			case <-ctx.Done():
+				pause.Stop()
+				return wait, false
+			}
 		}
 		tries := 0
 		for _, e := range chunk {
@@ -545,6 +564,12 @@ func (s *sender) send(l *lane, chunk []*entry, deadline time.Time) (out outcome,
 		s.mu.Unlock()
 		return wait, false
 	}
+}
+
+// room is true when ctx has more than d left.
+func room(ctx context.Context, d time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	return ctx.Err() == nil && (!ok || time.Until(deadline) > d)
 }
 
 // rejected counts the records a 2xx says were not kept.
@@ -619,7 +644,7 @@ func (c *Client) loadConfig() {
 		c.configAt = time.Now().Add(ttl)
 		c.mu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(internal, c.timeout)
+	ctx, cancel := context.WithTimeout(context.WithValue(c.bg, internalKey{}, true), c.timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.host+"/v1/config", nil)
 	if err != nil {
@@ -631,7 +656,7 @@ func (c *Client) loadConfig() {
 		c.debug("config could not be read: " + err.Error())
 		return
 	}
-	defer res.Body.Close()
+	defer discard(res)
 	if _, v, ok := strings.Cut(res.Header.Get("Cache-Control"), "max-age="); ok {
 		if n, err := strconv.Atoi(strings.TrimSpace(strings.Split(v, ",")[0])); err == nil && n >= 60 {
 			ttl = time.Duration(n) * time.Second
@@ -702,7 +727,8 @@ func older(have, want string) bool {
 }
 
 // CheckIn pings a heartbeat: status is "start", "ok", "fail" or an exit code "0" to "255".
-// runID pairs a start with its finish. It waits at most RequestTimeoutMs and never fails the job.
+// runID pairs a start with its finish. The ping is queued, so it never holds up the job;
+// Flush and Close send it.
 func (c *Client) CheckIn(ctx context.Context, token, status, runID string) {
 	if c.now() == nil {
 		return
@@ -729,6 +755,9 @@ func (c *Client) WithHeartbeat(ctx context.Context, token string, fn func(contex
 	defer func() {
 		if p := recover(); p != nil {
 			ping("fail", fmt.Sprint(p))
+			if live {
+				c.Flush(c.shutdown)
+			}
 			panic(p)
 		}
 		if err != nil {
@@ -739,6 +768,8 @@ func (c *Client) WithHeartbeat(ctx context.Context, token string, fn func(contex
 	}()
 	return fn(ctxOr(ctx))
 }
+
+type checkIn struct{ path, body string }
 
 func (c *Client) ping(token, status, run, body string) {
 	token = strings.TrimSpace(token)
@@ -761,9 +792,57 @@ func (c *Client) ping(token, status, run, body string) {
 	if run != "" {
 		path += "?rid=" + url.QueryEscape(run)
 	}
-	ctx, cancel := context.WithTimeout(internal, c.timeout)
+	c.mu.Lock()
+	if c.pinging++; c.pinging == 1 {
+		c.pinged = make(chan struct{})
+	}
+	c.mu.Unlock()
+	select {
+	case c.checkIns <- checkIn{path, clip(body, 10000)}:
+	default:
+		c.pingDone()
+		c.warn("heartbeat-full", "dropped a heartbeat ping: 100 are already waiting to be sent")
+	}
+}
+
+func (c *Client) pingDone() {
+	c.mu.Lock()
+	if c.pinging--; c.pinging == 0 {
+		close(c.pinged)
+	}
+	c.mu.Unlock()
+}
+
+// pings sends queued heartbeat pings one at a time, in order, until Close.
+func (c *Client) pings() {
+	for {
+		select {
+		case <-c.closed:
+			return
+		case p := <-c.checkIns:
+			c.sendCheckIn(p)
+			c.pingDone()
+		}
+	}
+}
+
+// pingsSent is closed once no ping is waiting.
+func (c *Client) pingsSent() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pinging == 0 {
+		return closedChan
+	}
+	return c.pinged
+}
+
+var closedChan = func() chan struct{} { ch := make(chan struct{}); close(ch); return ch }()
+
+func (c *Client) sendCheckIn(p checkIn) {
+	defer c.guard("heartbeat")
+	ctx, cancel := context.WithTimeout(context.WithValue(c.live, internalKey{}, true), c.timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.host+path, strings.NewReader(clip(body, 10000)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.host+p.path, strings.NewReader(p.body))
 	if err != nil {
 		return
 	}
@@ -773,7 +852,7 @@ func (c *Client) ping(token, status, run, body string) {
 		c.warn("heartbeat", "a heartbeat ping failed: "+err.Error())
 		return
 	}
-	res.Body.Close()
+	discard(res)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		c.warn("heartbeat:"+strconv.Itoa(res.StatusCode), fmt.Sprintf("a heartbeat ping was answered %d", res.StatusCode))
 	}
