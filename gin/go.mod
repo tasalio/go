@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	github.com/gin-gonic/gin v1.10.0
-	github.com/tasalio/go v0.0.0-20261203151439-2bf6e9590165
+	github.com/tasalio/go v0.0.0-20261203151439-9e7331560ebc
 )
 
 require (

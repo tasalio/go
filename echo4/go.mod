@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	github.com/labstack/echo/v4 v4.12.0
-	github.com/tasalio/go v0.0.0-20261203151439-2bf6e9590165
+	github.com/tasalio/go v0.0.0-20261203151439-9e7331560ebc
 )
 
 require (
