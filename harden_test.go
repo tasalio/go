@@ -1,0 +1,335 @@
+package tasalio_test
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"runtime"
+	"runtime/pprof"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tasalio/go"
+)
+
+// ingest is a stub Tasalio that records what it was sent and misbehaves as asked.
+type ingest struct {
+	*httptest.Server
+	mu    sync.Mutex
+	got   []string // path and decoded body
+	heads []http.Header
+}
+
+func newIngest(t *testing.T, fault string) *ingest {
+	in := &ingest{}
+	in.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			body, _ = gzip.NewReader(r.Body)
+		}
+		b, _ := io.ReadAll(body)
+		in.mu.Lock()
+		in.got = append(in.got, r.URL.Path+" "+string(b))
+		in.heads = append(in.heads, r.Header.Clone())
+		in.mu.Unlock()
+		switch fault {
+		case "slow":
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+			}
+		case "500", "429", "413":
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(map[string]int{"500": 500, "429": 429, "413": 413}[fault])
+		case "reset":
+			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+				conn.(*net.TCPConn).SetLinger(0)
+				conn.Close()
+			}
+		case "garbage":
+			w.WriteHeader(202)
+			w.Write([]byte("\x00\xff{not json"))
+		default:
+			w.WriteHeader(202)
+			w.Write([]byte(`{"received":1,"rejected":0,"errors":[]}`))
+		}
+	}))
+	t.Cleanup(in.Close)
+	return in
+}
+
+func (in *ingest) sent() string {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return strings.Join(in.got, "\n")
+}
+
+func client(t *testing.T, host string, o tasalio.Options) *tasalio.Client {
+	o.Key, o.Host = "tsl_sk_test", host
+	if o.Logger == nil {
+		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	c := tasalio.New(o)
+	t.Cleanup(func() { c.Close(time.Second) })
+	return c
+}
+
+// app is a service using every part of the SDK, the way the README sets it up.
+func app(c *tasalio.Client) http.Handler {
+	mux := http.NewServeMux()
+	log := slog.New(c.SlogHandler(nil))
+	mux.HandleFunc("GET /work/{id}", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		c.SetUser(ctx, "42")
+		c.Track(ctx, "worked", map[string]any{"n": 1})
+		log.InfoContext(ctx, "working")
+		c.CaptureException(ctx, errors.New("handled"))
+		c.StartSpan(ctx, "step", func(context.Context) error { return nil })
+		c.WithHeartbeat(ctx, "job", func(context.Context) error { return nil })
+		w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("GET /boom", func(http.ResponseWriter, *http.Request) { panic("boom") })
+	return recoverer(c.Middleware(mux))
+}
+
+func recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if recover() != nil {
+				w.WriteHeader(500)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// slowest calls the app n times per route and returns the slowest answer, failing on a changed status.
+func slowest(t *testing.T, h http.Handler, n int) time.Duration {
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	var worst time.Duration
+	for i := 0; i < n; i++ {
+		for path, want := range map[string]int{"/work/7": 200, "/boom": 500} {
+			start := time.Now()
+			res, err := http.Get(srv.URL + path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			worst = max(worst, time.Since(start))
+			if res.StatusCode != want {
+				t.Errorf("%s answered %d, want %d", path, res.StatusCode, want)
+			}
+		}
+	}
+	return worst
+}
+
+func TestTheAppNeverNoticesTheIngest(t *testing.T) {
+	plain := slowest(t, recoverer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/boom" {
+			panic("boom")
+		}
+		w.Write([]byte("ok"))
+	})), 20)
+	for _, fault := range []string{"ok", "down", "slow", "500", "429", "413", "reset", "garbage"} {
+		t.Run(fault, func(t *testing.T) {
+			in := newIngest(t, fault)
+			host := in.URL
+			if fault == "down" {
+				in.Close()
+			}
+			c := client(t, host, tasalio.Options{FlushAt: 1, RequestTimeoutMs: 300})
+			if worst := slowest(t, app(c), 20); worst > plain+200*time.Millisecond {
+				t.Errorf("slowest answer %s with the SDK, %s without", worst, plain)
+			}
+			start := time.Now()
+			ok := c.Close(500 * time.Millisecond)
+			if took := time.Since(start); took > 1500*time.Millisecond {
+				t.Errorf("Close took %s with a 500ms budget", took)
+			}
+			if ok != (fault == "ok" || fault == "garbage") {
+				t.Errorf("Close returned %v", ok)
+			}
+		})
+	}
+}
+
+func TestFlushKeepsItsDeadlineBehindAnotherFlush(t *testing.T) {
+	in := newIngest(t, "slow")
+	c := client(t, in.URL, tasalio.Options{})
+	c.Track(context.Background(), "queued", nil)
+	go c.Flush(5 * time.Second)
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if c.FlushWithContext(ctx) {
+		t.Error("a flush that could not send returned true")
+	}
+	if took := time.Since(start); took > 400*time.Millisecond {
+		t.Errorf("FlushWithContext took %s past a 100ms deadline", took)
+	}
+}
+
+func TestHeartbeatsNeverHoldUpTheJob(t *testing.T) {
+	in := newIngest(t, "slow")
+	c := client(t, in.URL, tasalio.Options{})
+	start := time.Now()
+	c.WithHeartbeat(context.Background(), "nightly", func(context.Context) error { return nil })
+	c.CheckIn(context.Background(), "nightly", "ok", "")
+	if took := time.Since(start); took > 100*time.Millisecond {
+		t.Errorf("the job waited %s on its heartbeat", took)
+	}
+	ok := newIngest(t, "ok")
+	c2 := client(t, ok.URL, tasalio.Options{})
+	c2.WithHeartbeat(context.Background(), "nightly", func(context.Context) error { return errors.New("failed") })
+	if !c2.Flush(time.Second) || !strings.Contains(ok.sent(), "/v1/check-ins/nightly/start") || !strings.Contains(ok.sent(), "/v1/check-ins/nightly/fail failed") {
+		t.Errorf("Flush did not send the pings in order:\n%s", ok.sent())
+	}
+}
+
+func TestNoGoroutineOutlivesClose(t *testing.T) {
+	in := newIngest(t, "ok")
+	before := runtime.NumGoroutine()
+	for i := 0; i < 3; i++ {
+		c := tasalio.New(tasalio.Options{Key: "tsl_sk_test", Host: in.URL, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		ctx := c.EnterScope(context.Background())
+		c.CaptureException(ctx, errors.New("x"))
+		c.Track(ctx, "y", nil)
+		c.CheckIn(ctx, "z", "ok", "")
+		c.Go(ctx, func(context.Context) {})
+		c.Close(time.Second)
+	}
+	in.CloseClientConnections()
+	deadline := time.Now().Add(3 * time.Second)
+	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := runtime.NumGoroutine(); n > before {
+		pprof.Lookup("goroutine").WriteTo(os.Stderr, 1)
+		t.Errorf("%d goroutines after Close, %d before", n, before)
+	}
+}
+
+func TestAContextWithoutScopeKeepsNoUser(t *testing.T) {
+	in := newIngest(t, "ok")
+	c := client(t, in.URL, tasalio.Options{})
+	c.SetUser(context.Background(), "leaked")
+	c.AddBreadcrumb(context.Background(), tasalio.Breadcrumb{Message: "leaked crumb"})
+	c.CaptureException(c.EnterScope(context.Background()), errors.New("in a job"))
+	c.CaptureException(context.Background(), errors.New("bare"))
+	c.Flush(time.Second)
+	if s := in.sent(); strings.Contains(s, `"user_id":"leaked"`) || strings.Contains(s, `"message":"leaked crumb"`) {
+		t.Errorf("a bare context's user or breadcrumb was sent:\n%s", s)
+	}
+}
+
+func TestGoForksTheScope(t *testing.T) {
+	c := client(t, newIngest(t, "ok").URL, tasalio.Options{})
+	ctx := c.EnterScope(context.Background())
+	c.SetUser(ctx, "request-user")
+	done := make(chan struct{})
+	c.Go(ctx, func(ctx context.Context) { c.SetUser(ctx, "goroutine-user"); close(done) })
+	<-done
+	if u, _, _ := c.Identity(ctx); u != "request-user" {
+		t.Errorf("the goroutine changed the request's user to %q", u)
+	}
+}
+
+func explode() { panic("deep") }
+
+func TestPanicStackEndsWhereItPanicked(t *testing.T) {
+	exs := sent(t, func(c *tasalio.Client) {
+		defer func() { recover() }()
+		defer c.Recover(context.Background())
+		explode()
+	})
+	frames := exs[0].(map[string]any)["stack"].([]any)
+	if last := frames[len(frames)-1].(map[string]any); last["function"] != "explode" {
+		t.Errorf("the top frame is %v, not the panic", last["function"])
+	}
+}
+
+func TestClientDisconnectsAreNotCrashes(t *testing.T) {
+	in := newIngest(t, "ok")
+	c := client(t, in.URL, tasalio.Options{})
+	h := recoverer(c.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(&net.OpError{Op: "write", Net: "tcp", Err: errors.New("write: broken pipe")})
+	})))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	c.Flush(time.Second)
+	if strings.Contains(in.sent(), "/v1/errors") {
+		t.Errorf("a broken pipe was reported:\n%s", in.sent())
+	}
+}
+
+func TestAddressHeadersNeedSendDefaultPii(t *testing.T) {
+	for _, pii := range []bool{false, true} {
+		in := newIngest(t, "ok")
+		c := client(t, in.URL, tasalio.Options{SendDefaultPii: pii})
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("X-Forwarded-For", "203.0.113.9")
+		r.Header.Set("X-Real-Ip", "203.0.113.9")
+		r.Header.Set("Accept", "text/html")
+		c.CaptureException(c.ScopeFromRequest(r), errors.New("x"))
+		c.Flush(time.Second)
+		if s := in.sent(); strings.Contains(s, `"X-Forwarded-For":"203`) != pii || !strings.Contains(s, `"Accept":"text/html"`) {
+			t.Errorf("SendDefaultPii %v sent:\n%s", pii, s)
+		}
+	}
+}
+
+func TestAHookThatCapturesDoesNotRecurse(t *testing.T) {
+	in := newIngest(t, "ok")
+	var c *tasalio.Client
+	c = client(t, in.URL, tasalio.Options{BeforeSend: func(m map[string]any) map[string]any {
+		c.CaptureException(context.Background(), errors.New("from the hook"))
+		return m
+	}})
+	c.CaptureException(context.Background(), errors.New("original"))
+	c.Flush(time.Second)
+	if s := in.sent(); !strings.Contains(s, `"value":"original"`) || strings.Contains(s, `"value":"from the hook"`) {
+		t.Errorf("sent:\n%s", s)
+	}
+}
+
+func TestURLErrorsLoseTheirQuery(t *testing.T) {
+	exs := sent(t, func(c *tasalio.Client) {
+		c.CaptureException(context.Background(), fmt.Errorf("call: %w", &url.Error{Op: "Get", URL: "https://u:p@api.test/x?token=secret", Err: errors.New("timeout")}))
+	})
+	if v := fmt.Sprint(exs[0].(map[string]any)["value"]); strings.Contains(v, "secret") || strings.Contains(v, "u:p") || !strings.Contains(v, "https://api.test/x") {
+		t.Errorf("value %q", v)
+	}
+}
+
+type counting struct{ n int }
+
+func (c *counting) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.n++
+	return &http.Response{StatusCode: 202, Body: io.NopCloser(bytes.NewReader(nil)), Header: http.Header{}}, nil
+}
+
+func TestTheSDKKeepsOffTheAppsDefaultTransport(t *testing.T) {
+	in := newIngest(t, "ok")
+	saved := http.DefaultTransport
+	wrapped := &counting{}
+	http.DefaultTransport = wrapped
+	defer func() { http.DefaultTransport = saved }()
+	c := client(t, in.URL, tasalio.Options{})
+	c.Track(context.Background(), "x", nil)
+	if !c.Flush(time.Second) || wrapped.n > 0 {
+		t.Errorf("the SDK sent %d requests through the app's DefaultTransport", wrapped.n)
+	}
+}
