@@ -1,10 +1,10 @@
 module github.com/tasalio/go/zap
 
-go 1.23
+go 1.26
 
 require (
-	github.com/tasalio/go v0.0.0
-	go.uber.org/zap v1.28.0
+	github.com/tasalio/go v0.0.0-20261203151439-2bf6e9590165
+	go.uber.org/zap v1.26.0
 )
 
 require go.uber.org/multierr v1.10.0 // indirect

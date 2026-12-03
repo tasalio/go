@@ -1,4 +1,5 @@
-// Package tasalioecho connects Echo to Tasalio with one line: e.Use(tasalioecho.New()).
+// Package tasalioecho connects Echo v4 to Tasalio with one line: e.Use(tasalioecho.New()).
+// Echo v5 is github.com/tasalio/go/echo.
 package tasalioecho
 
 import (
