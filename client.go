@@ -61,9 +61,6 @@ func New(o Options) (c *Client) {
 	c = &Client{o: o, closed: make(chan struct{}), closeDone: make(chan struct{}), base: &scope{}, configLoaded: make(chan struct{}),
 		logged: map[string]time.Time{}, seen: map[string]time.Time{}, traces: map[string]int{}, wake: make(chan struct{}, 1)}
 	c.logger = o.Logger
-	if c.logger == nil {
-		c.logger = slog.Default()
-	}
 	defer func() {
 		if p := recover(); p != nil {
 			c.inert = true
