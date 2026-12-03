@@ -61,6 +61,16 @@ func (c *Client) scope(ctx context.Context) *scope {
 	return c.base
 }
 
+// unit is the scope of the unit of work in ctx, or nil with a debug line when ctx has none:
+// a user, breadcrumb or reset set there would otherwise reach every other context without one.
+func (c *Client) unit(ctx context.Context, call string) *scope {
+	if s := c.scope(ctx); s != c.base {
+		return s
+	}
+	c.debug(call + " was given a context without a scope and did nothing; pass the request's context, or start one with Middleware, EnterScope or WithScope")
+	return nil
+}
+
 func (s *scope) copy(actor bool) *scope {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -237,10 +247,11 @@ func (c *Client) SetUser(ctx context.Context, userID string) {
 	if id == "" && strings.TrimSpace(userID) != "" {
 		c.warn("invalid-user", "SetUser was given a value that is not a user id; the user is cleared")
 	}
-	s := c.scope(ctx)
-	s.mu.Lock()
-	s.user = id
-	s.mu.Unlock()
+	if s := c.unit(ctx, "SetUser"); s != nil {
+		s.mu.Lock()
+		s.user = id
+		s.mu.Unlock()
+	}
 }
 
 // Reset clears the current scope and re-applies the configured Tags.
@@ -248,7 +259,10 @@ func (c *Client) Reset(ctx context.Context) {
 	if c.inert {
 		return
 	}
-	s := c.scope(ctx)
+	s := c.unit(ctx, "Reset")
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	s.user, s.device, s.session, s.crumbs, s.extra, s.props = "", "", "", nil, nil, nil
 	s.tags = maps.Clone(c.o.Tags)
@@ -326,10 +340,13 @@ func (c *Client) AddBreadcrumb(ctx context.Context, b Breadcrumb) {
 	if len(b.Data) > 0 {
 		item["data"] = c.cleanMap(b.Data)
 	}
+	s := c.unit(ctx, "AddBreadcrumb")
+	if s == nil {
+		return
+	}
 	if item = c.hook(c.o.BeforeBreadcrumb, item, "BeforeBreadcrumb"); item == nil {
 		return
 	}
-	s := c.scope(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.crumbs = append(s.crumbs, item)

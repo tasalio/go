@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"math"
@@ -250,6 +251,10 @@ func (c *Client) Serve(r *http.Request, route func() string, next func(*http.Req
 		next(r)
 		return
 	}
+	if outer, ok := r.Context().Value(spanKey{c}).(*span); ok && outer.kind == KindServer {
+		c.nest(r, route, next)
+		return
+	}
 	var ctx context.Context
 	var sp *span
 	func() {
@@ -305,6 +310,27 @@ func (c *Client) Serve(r *http.Request, route func() string, next func(*http.Req
 	status = next(r.WithContext(ctx))
 }
 
+// nest runs a request a Serve further out already covers, as when Middleware wraps a router
+// that has its own adapter: that Serve keeps the span and the panic, and takes this route when it has one.
+func (c *Client) nest(r *http.Request, route func() string, next func(*http.Request) int) {
+	if s := c.scope(r.Context()); route != nil {
+		func() {
+			defer c.guard("Serve")
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			outer := s.route
+			s.route = func() (out string) {
+				defer func() { _ = recover() }()
+				if out = route(); out == "" && outer != nil {
+					out = outer()
+				}
+				return out
+			}
+		}()
+	}
+	next(r)
+}
+
 func host(hostport string) string {
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
 		return h
@@ -318,7 +344,7 @@ type statusWriter struct {
 }
 
 func (w *statusWriter) WriteHeader(code int) {
-	if w.status == 0 && code >= 200 {
+	if w.status == 0 && (code >= 200 || code == http.StatusSwitchingProtocols) {
 		w.status = code
 	}
 	w.ResponseWriter.WriteHeader(code)
@@ -336,6 +362,17 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *statusWriter) Flush()                      { _ = http.NewResponseController(w.ResponseWriter).Flush() }
 func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+// ReadFrom keeps io.Copy's sendfile path when the writer underneath has one.
+func (w *statusWriter) ReadFrom(r io.Reader) (int64, error) {
+	if w.status == 0 {
+		w.status = 200
+	}
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(w.ResponseWriter, r)
 }
 
 // RoundTripper makes a CLIENT span for each outgoing request and sends traceparent and baggage
@@ -402,6 +439,17 @@ func (t *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		}()
 	}
 	return res, err
+}
+
+// CloseIdleConnections passes on to the base transport, as http.Client expects of a wrapper.
+func (t *roundTripper) CloseIdleConnections() {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if b, ok := base.(interface{ CloseIdleConnections() }); ok {
+		b.CloseIdleConnections()
+	}
 }
 
 func (c *Client) propagates(full, hostname string) bool {
@@ -484,7 +532,7 @@ func otlpValue(v any) map[string]any {
 	return map[string]any{"stringValue": fmt.Sprint(v)}
 }
 
-// SlogHandler sends slog records at Info and above to Tasalio as logs, and an Error record
+// SlogHandler sends slog records at LogLevel (default Info) and above to Tasalio as logs, and an Error record
 // carrying an error attribute also as an error. next, if not nil, gets every record as before.
 func (c *Client) SlogHandler(next slog.Handler) slog.Handler { return &slogHandler{c: c, next: next} }
 
@@ -506,7 +554,7 @@ func (h *slogHandler) client() *Client {
 }
 
 func (h *slogHandler) Enabled(ctx context.Context, l slog.Level) bool {
-	return l >= slog.LevelInfo || h.next != nil && h.next.Enabled(ctx, l)
+	return l >= h.client().o.LogLevel || h.next != nil && h.next.Enabled(ctx, l)
 }
 
 func (h *slogHandler) Handle(ctx context.Context, r slog.Record) error {
@@ -514,7 +562,7 @@ func (h *slogHandler) Handle(ctx context.Context, r slog.Record) error {
 	if h.next != nil && h.next.Enabled(ctx, r.Level) {
 		err = h.next.Handle(ctx, r)
 	}
-	if r.Level >= slog.LevelInfo && !isInternal(ctx) {
+	if r.Level >= h.client().o.LogLevel && !isInternal(ctx) {
 		h.client().logRecord(ctx, r, h.attrs, h.group)
 	}
 	return err

@@ -219,8 +219,17 @@ func TestFixtures(t *testing.T) {
 				}
 				r := &run{t: t, clients: map[string]*Client{}, logs: &levels{count: map[slog.Level]int{}}, closes: map[string]chan bool{}, hostile: file == "hostile.json"}
 				r.start(sc)
+				// The steps run as one unit of work, as a request handler or a job would.
 				ctx := context.Background()
+				for _, c := range r.clients {
+					ctx = c.EnterScope(ctx)
+				}
 				r.steps(ctx, sc.Steps)
+				for _, c := range r.clients {
+					if !c.inert {
+						<-c.pingsSent()
+					}
+				}
 				r.check(sc.Expect)
 				for _, c := range r.clients {
 					c.Close(0)
