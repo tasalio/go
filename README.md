@@ -62,7 +62,9 @@ Errors, events, logs, traces and heartbeats from Go services to [Tasalio](https:
 go get github.com/tasalio/go
 ```
 
-Go 1.23 or newer. CI runs the two latest Go releases.
+**Support policy.** The Go releases still in upstream support, today Go 1.26 and 1.27; every module's `go` line is the older one, and CI tests both on Linux, macOS and Windows. Framework modules support the last two majors where a framework has two (Echo v5 and v4, Fiber v3 and v2), and CI tests each at its oldest supported release and its latest: Gin 1.10, Echo 5.0 and 4.12, Fiber 3.0 and 2.52, zap 1.26, zerolog 1.32, OpenTelemetry 1.30.
+
+**Stability.** Before 1.0, a minor release may change the API, and the changelog lists every change under "Breaking". From 1.0, a breaking change only comes with a new major module path (`/v2`). The integration modules share the core's version. `api.txt` holds the public API, and CI fails when it changes by accident.
 
 ## Setup
 
@@ -99,13 +101,23 @@ r.Use(tasaliogin.New())
 ### Echo
 
 ```go
-import tasalioecho "github.com/tasalio/go/echo"
+import tasalioecho "github.com/tasalio/go/echo"   // Echo v5; github.com/tasalio/go/echo4 for Echo v4
 
 e := echo.New()
 e.Use(tasalioecho.New())
 ```
 
-Every middleware gives each request a fresh scope from its `traceparent`, `baggage` and the `tsl_did`/`tsl_ses` cookies, so server errors, logs and spans belong to the browser visitor who made the request. It records a SERVER span named `GET /orders/{id}`, reports a panic and passes it on unchanged, and Gin and Echo also report a handler's error once it becomes a 5xx.
+### Fiber
+
+```go
+import tasaliofiber "github.com/tasalio/go/fiber"  // Fiber v3; github.com/tasalio/go/fiber2 for Fiber v2
+
+app := fiber.New()
+app.Use(tasaliofiber.New())
+app.Get("/orders/:id", func(c fiber.Ctx) error { tasalio.SetUser(c.Context(), id); … }) // c.UserContext() in v2
+```
+
+Every middleware gives each request a fresh scope from its `traceparent`, `baggage` and the `tsl_did`/`tsl_ses` cookies, so server errors, logs and spans belong to the browser visitor who made the request. It records a SERVER span named `GET /orders/{id}`, reports a panic and passes it on unchanged, and Gin, Echo and Fiber also report a handler's error once it becomes a 5xx. A panic from a client that went away (`broken pipe`, `connection reset by peer`) is not reported. Stacking two middlewares (`tasalio.Middleware` around a router with its own adapter) still gives one span per request.
 
 ### Logs: slog, zap, zerolog
 
@@ -115,7 +127,7 @@ logger := zap.New(zapcore.NewTee(core, tasaliozap.Core()))          // github.co
 logger := zerolog.New(zerolog.MultiLevelWriter(os.Stderr, tasaliozerolog.Writer())) // github.com/tasalio/go/zerolog
 ```
 
-Records at Info and above are sent. An Error record that carries an `error` attribute (`slog.Error("charge failed", "err", err)`) is also sent as an error, once. Use the `…Context` slog methods so a record links to its request. zap takes a context as a field, `zap.Any("ctx", ctx)`. zerolog hands writers no context, so its records carry no trace or person.
+Records at `LogLevel` (default Info) and above are sent. An Error record that carries an `error` attribute (`slog.Error("charge failed", "err", err)`) is also sent as an error, once. Use the `…Context` slog methods so a record links to its request. zap takes a context as a field, `zap.Any("ctx", ctx)`. zerolog hands writers no context, so its records carry no trace or person.
 
 ### OpenTelemetry
 
@@ -150,13 +162,19 @@ tasalio.WithHeartbeat(ctx, os.Getenv("NIGHTLY_SYNC_TOKEN"), func(ctx context.Con
 tasalio.CheckIn(ctx, token, "start", runID)             // or "ok", "fail", an exit code "0" to "255"
 ```
 
-**Errors.** Go errors carry no stack, so the SDK records the stack where `CaptureException` was called. An error that carries its own (`Callers() []uintptr`, or `pkg/errors`' `StackTrace()`) keeps it. The chain from `errors.Unwrap` and `errors.Join` is sent as the cause list, outermost first, at most five. Frames from your main module are in-app, with five lines of source either side when the file is readable.
+**Errors.** Go errors carry no stack, so the SDK records the stack where `CaptureException` was called. An error that carries its own (`Callers() []uintptr`, `pkg/errors`' `StackTrace()`, go-errors' `StackFrames()`, pingcap's `GetStackTracer()`) keeps it. The chain from `errors.Unwrap`, `errors.Join` and `Cause()` is sent as the cause list, outermost first, at most five. A panic's stack ends at the line that panicked. Frames from your main module are in-app, with five lines of source either side when the file is readable (production binaries usually ship without their sources, so expect none there). A URL inside a `*url.Error` loses its query and credentials.
 
-**Scope.** Scope lives in `context.Context`. The middleware starts a fresh one per request; `tasalio.EnterScope(ctx)` starts one for a job and `tasalio.ScopeFromRequest(r)` for a request your own code handles. `WithScope(ctx, fn)` forks the current scope. `SetUser(ctx, "")` clears the user but keeps the device; `Reset(ctx)` clears the whole scope. Setters given a context without a scope change the process-wide scope that every fresh scope starts from: its tags, context and registered properties, never its user.
+**Scope.** Scope lives in `context.Context`. The middleware starts a fresh one per request; `tasalio.EnterScope(ctx)` starts one for a job and `tasalio.ScopeFromRequest(r)` for a request your own code handles. `WithScope(ctx, fn)` forks the current scope. `SetUser(ctx, "")` clears the user but keeps the device; `Reset(ctx)` clears the whole scope, so call it where a request or job signs a person out and goes on working. `tasalio.Go` runs a goroutine in a fork of the scope. `SetTag`, `SetContext` and `Register` given a context without a scope (`context.Background()`) change the process-wide scope every fresh scope starts from. `SetUser`, `AddBreadcrumb` and `Reset` there do nothing (with a debug line), so one request's person never leaks into another's work.
 
 **Several clients.** `tasalio.New(opts)` builds another client; each has its own scope in the context and its own `Middleware`, `RoundTripper`, `SlogHandler` and adapters (`tasaliogin.New(client)`).
 
-**Serverless.** Call `tasalio.Flush(0)` before the handler returns. `Flush` and `Close` return true when everything queued was accepted; false is telemetry news, never an error to act on.
+**Heartbeats** are queued and sent in the background in order, so a slow or down ingest never holds up the job; `Flush` and `Close` send them. A job that panics inside `WithHeartbeat` flushes its `fail` before the panic goes on.
+
+**Serverless.** Call `tasalio.Flush(0)`, or `tasalio.FlushWithContext(ctx)`, before the handler returns. `Flush` and `Close` keep to their timeout and return true when everything queued was accepted; false is telemetry news, never an error to act on.
+
+**Consent.** Backend services keep no visitor storage, so there is nothing to consent to here: the browser SDK decides, and the server follows the device and session it was sent.
+
+**Check the setup.** `TASALIO_KEY=tsl_sk_… go run github.com/tasalio/go/cmd/verify` sends a test error, event, log and span (and a heartbeat to `TASALIO_HEARTBEAT`), prints every answer, and exits 1 when something was refused.
 
 ## Options
 
@@ -174,24 +192,40 @@ tasalio.CheckIn(ctx, token, "start", runID)             // or "ok", "fail", an e
 | `TracesSampleRate` | `TASALIO_TRACES_SAMPLE_RATE` | 1 | Follows an incoming `traceparent`'s decision |
 | `FlushAt`, `FlushIntervalMs`, `MaxQueueSize` | | 100, 5000, 1000 | |
 | `RequestTimeoutMs`, `ShutdownTimeoutMs` | | 10000, 2000 | |
-| `SendDefaultPii` | | false | |
+| `SendDefaultPii` | | false | true also sends the visitor's address headers (`X-Forwarded-For`, `X-Real-Ip`, `Forwarded`, `Via`). Cookies and `Authorization` are always left out |
 | `RedactedKeys` | | | Added to the built-in list; keys match by whole words (`user_token`, `X-Api-Key`) |
 | `IgnoreErrors` | | | Substrings, or `/patterns/`, of an error's type or message |
 | `Tags` | | | Tags every scope starts with; `Reset` keeps them |
 | `BeforeSend`, `BeforeTrack`, `BeforeBreadcrumb`, `BeforeSendLog`, `BeforeSendSpan` | | | Get the record as a map; return it, changed or not, or nil to drop it |
 | `TracePropagationTargets` | | none | Hosts (or URL prefixes) that get `traceparent` and `baggage` |
+| `LogLevel` | | Info | The lowest slog level sent as a log (zap and zerolog included) |
 | `Logger` | | `slog.Default()` | Where the SDK writes its own messages |
-| `Transport` | | `http.DefaultTransport` | Redirects are never followed |
+| `Transport` | | a clone of `http.DefaultTransport` | The SDK's own connection pool, honouring `HTTPS_PROXY` and `SSL_CERT_FILE`, and never one the app has wrapped for tracing. Redirects are never followed |
 
 Remote settings from `/v1/config` can turn products off or lower sample rates, never raise them.
 
 **Default integrations.** None: Go has no globals to patch. Everything is one of the explicit pieces above, so `Integrations` and `DefaultIntegrations` do not exist in this SDK.
 
+## Overhead
+
+From `go test -bench .` on an Apple M-series laptop (Go 1.27, linux/arm64 container); CI runs the same benchmarks.
+
+| What | Cost |
+|---|---|
+| `Middleware` per request | +8 µs and +23 KB allocated over a bare handler (0.5 µs), the SERVER span included |
+| `Track` | 5 µs, 15 KB |
+| `slog` record through `SlogHandler` | 6.5 µs, 19 KB |
+| `CaptureException` | 2 µs when deduplicated; the first of a kind also walks its stack |
+| Send path, 100 events gzipped into one request | 0.55 ms |
+| Memory at the queue cap (1,000 records of 1 KB in each lane) | 2.7 MB |
+
+Nothing on the request path waits on the network: records are queued and one background goroutine sends them.
+
 ## For coding agents
 
 ```md
 Tasalio (Go): tasalio.Init(tasalio.Options{}) in main with `defer tasalio.Close(0)`; TASALIO_KEY is the secret key.
-Wrap the router: tasalio.Middleware(mux), r.Use(tasalio.Middleware) for Chi, r.Use(tasaliogin.New()) for Gin, e.Use(tasalioecho.New()) for Echo.
+Wrap the router: tasalio.Middleware(mux), r.Use(tasalio.Middleware) for Chi, r.Use(tasaliogin.New()) for Gin, e.Use(tasalioecho.New()) for Echo, app.Use(tasaliofiber.New()) for Fiber.
 Logs: slog.SetDefault(slog.New(tasalio.SlogHandler(handler))) and use slog.InfoContext(ctx, …).
 Pass the request's ctx to every tasalio call. Report goroutine panics with tasalio.Go(ctx, fn) or defer tasalio.Recover(ctx).
 ```

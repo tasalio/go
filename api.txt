@@ -1,0 +1,381 @@
+== github.com/tasalio/go
+package tasalio // import "github.com/tasalio/go"
+
+Package tasalio sends errors, events, logs, traces and heartbeats to Tasalio.
+
+CONSTANTS
+
+const (
+	KindInternal = 1
+	KindServer   = 2
+	KindClient   = 3
+	KindConsumer = 5
+)
+    Span kinds, as OTLP numbers them.
+
+const Version = "0.1.0"
+    Version is the SDK version sent as $lib_version.
+
+
+FUNCTIONS
+
+func AddBreadcrumb(ctx context.Context, b Breadcrumb)
+func CaptureException(ctx context.Context, err error, call ...Call) string
+func CaptureMessage(ctx context.Context, msg string, call ...Call) string
+func CheckIn(ctx context.Context, token, status, runID string)
+func Close(timeout time.Duration) bool
+func EnterScope(ctx context.Context) context.Context
+func Flush(timeout time.Duration) bool
+func FlushWithContext(ctx context.Context) bool
+func Go(ctx context.Context, fn func(context.Context))
+func Identify(ctx context.Context, userID string, set, setOnce map[string]any, call ...Call)
+func Middleware(next http.Handler) http.Handler
+func Ptr[T any](v T) *T
+    Ptr returns a pointer to v, for the pointer fields of Options.
+
+func Recover(ctx context.Context)
+    Recover reports a panic and panics on with the same value. Defer it
+    directly: defer tasalio.Recover(ctx).
+
+func Register(ctx context.Context, props map[string]any)
+func Reset(ctx context.Context)
+func RoundTripper(base http.RoundTripper) http.RoundTripper
+func ScopeFromRequest(r *http.Request) context.Context
+func SetContext(ctx context.Context, name string, value any)
+func SetTag(ctx context.Context, key, value string)
+func SetTags(ctx context.Context, tags map[string]string)
+func SetTraits(ctx context.Context, set, setOnce map[string]any)
+func SetUser(ctx context.Context, userID string)
+func SlogHandler(next slog.Handler) slog.Handler
+func StartSpan(ctx context.Context, name string, fn func(context.Context) error) error
+func Track(ctx context.Context, name string, props map[string]any, call ...Call)
+func Unregister(ctx context.Context, key string)
+func UnsetTraits(ctx context.Context, keys ...string)
+func WithHeartbeat(ctx context.Context, token string, fn func(context.Context) error) error
+func WithScope(ctx context.Context, fn func(context.Context) error) error
+
+TYPES
+
+type Breadcrumb struct {
+	Category, Message, Level string
+	Data                     map[string]any
+}
+    Breadcrumb is a step recorded for the next error.
+
+type Call struct {
+	UserID, DeviceID string
+	Unhandled        bool              // captures: the app did not handle it
+	Level            string            // captures: fatal, error, warning or info
+	Tags             map[string]string // captures
+	Context          map[string]any    // captures
+	Mechanism        string            // captures: how it was caught, such as framework; default manual
+}
+    Call carries per-call options. UserID and DeviceID apply to that call only.
+
+type Client struct {
+	// Has unexported fields.
+}
+    Client sends to one Tasalio project. Build it with New or Init; every method
+    is safe on any input and never panics into the caller.
+
+func Default() *Client
+    Default is the client Init built. Before Init it is an inert client that
+    warns once.
+
+func Init(o Options) *Client
+    Init builds the default client the package-level functions use. A second
+    Init warns and returns the first client.
+
+func New(o Options) (c *Client)
+    New builds a client. It never fails: without a key it logs one error and
+    sends nothing.
+
+func (c *Client) AddBreadcrumb(ctx context.Context, b Breadcrumb)
+    AddBreadcrumb records a step for the next error of the current scope.
+
+func (c *Client) CaptureException(ctx context.Context, err error, call ...Call) string
+    CaptureException sends err with the stack of this call, and each error it
+    wraps (errors.Unwrap, errors.Join) as the cause chain. It returns the event
+    id, or "" when dropped.
+
+func (c *Client) CaptureMessage(ctx context.Context, msg string, call ...Call) string
+    CaptureMessage sends a message as an error. Level defaults to info.
+
+func (c *Client) CheckIn(ctx context.Context, token, status, runID string)
+    CheckIn pings a heartbeat: status is "start", "ok", "fail" or an exit code
+    "0" to "255". runID pairs a start with its finish. The ping is queued,
+    so it never holds up the job; Flush and Close send it.
+
+func (c *Client) Close(timeout time.Duration) bool
+    Close flushes within timeout (0: ShutdownTimeoutMs) and stops for good.
+    Every call returns the first call's outcome.
+
+func (c *Client) EnterScope(ctx context.Context) context.Context
+    EnterScope starts a fresh unit of work (a job, a task) with no actor and a
+    new trace id.
+
+func (c *Client) Flush(timeout time.Duration) bool
+    Flush sends what is queued, heartbeat pings included, and waits up to
+    timeout (0: RequestTimeoutMs). It returns true when everything queued at the
+    call was accepted.
+
+func (c *Client) FlushWithContext(ctx context.Context) bool
+    FlushWithContext is Flush bounded by ctx instead of a timeout.
+
+func (c *Client) Go(ctx context.Context, fn func(context.Context))
+    Go runs fn in a goroutine, in a fork of ctx's scope, and reports a panic in
+    it before the process dies.
+
+func (c *Client) Identify(ctx context.Context, userID string, set, setOnce map[string]any, call ...Call)
+    Identify links the current device to userID, sets traits, and makes userID
+    the scope's user.
+
+func (c *Client) Identity(ctx context.Context) (userID, deviceID, sessionID string)
+    Identity is the user, device and session of the scope in ctx.
+
+func (c *Client) Logger() *slog.Logger
+    Logger is a *slog.Logger that writes to Tasalio only.
+
+func (c *Client) Middleware(next http.Handler) http.Handler
+    Middleware gives every request a fresh scope from its headers and cookies,
+    a SERVER span, and reports a panic before passing it on. It works with
+    net/http, Chi and gorilla/mux.
+
+func (c *Client) Recover(ctx context.Context)
+    Recover reports a panic and panics on with the same value. Defer it
+    directly.
+
+func (c *Client) Register(ctx context.Context, props map[string]any)
+    Register adds properties to every event of the current scope; they never
+    reach errors.
+
+func (c *Client) Reset(ctx context.Context)
+    Reset clears the current scope and re-applies the configured Tags.
+
+func (c *Client) RoundTripper(base http.RoundTripper) http.RoundTripper
+    RoundTripper makes a CLIENT span for each outgoing request and sends
+    traceparent and baggage to TracePropagationTargets. base nil means
+    http.DefaultTransport.
+
+func (c *Client) ScopeFromRequest(r *http.Request) context.Context
+    ScopeFromRequest starts a fresh unit of work for an incoming request,
+    continuing its traceparent and adopting the device and session from baggage
+    or the tsl_did and tsl_ses cookies.
+
+func (c *Client) SendSpan(d SpanData)
+    SendSpan queues a span made by another tracer.
+
+func (c *Client) Serve(r *http.Request, route func() string, next func(*http.Request) int)
+    Serve runs one framework request: a fresh scope, a SERVER span named by
+    route() once next returns its status, and a panic reported then passed on.
+    Framework adapters build on it.
+
+func (c *Client) SetContext(ctx context.Context, name string, value any)
+    SetContext annotates errors of the current scope; it never reaches events.
+
+func (c *Client) SetTag(ctx context.Context, key, value string)
+
+func (c *Client) SetTags(ctx context.Context, tags map[string]string)
+
+func (c *Client) SetTraits(ctx context.Context, set, setOnce map[string]any)
+    SetTraits sets traits of the current scope's user.
+
+func (c *Client) SetUser(ctx context.Context, userID string)
+    SetUser sets the user of the current scope. An empty id clears it; the
+    device stays.
+
+func (c *Client) SlogHandler(next slog.Handler) slog.Handler
+    SlogHandler sends slog records at LogLevel (default Info) and above to
+    Tasalio as logs, and an Error record carrying an error attribute also as an
+    error. next, if not nil, gets every record as before.
+
+func (c *Client) StartSpan(ctx context.Context, name string, fn func(context.Context) error) (err error)
+    StartSpan runs fn in a span named name, under the request or span in ctx,
+    and returns fn's error.
+
+func (c *Client) Track(ctx context.Context, name string, props map[string]any, call ...Call)
+    Track sends an event. Names starting with $ are reserved for the SDKs.
+
+func (c *Client) Unregister(ctx context.Context, key string)
+
+func (c *Client) UnsetTraits(ctx context.Context, keys ...string)
+    UnsetTraits removes traits of the current scope's user.
+
+func (c *Client) UseTraceContext(fn func(context.Context) (traceID, spanID string, ok bool))
+    UseTraceContext makes errors and logs take their trace from fn, such as an
+    OpenTelemetry span in ctx, and stops the built-in tracer from sending spans.
+    The otel module calls it.
+
+func (c *Client) WithHeartbeat(ctx context.Context, token string, fn func(context.Context) error) (err error)
+    WithHeartbeat sends start, runs fn, then ok, or fail with the error's
+    message. It returns fn's error.
+
+func (c *Client) WithScope(ctx context.Context, fn func(context.Context) error) error
+    WithScope runs fn in a fork of the current scope and returns what fn
+    returns.
+
+type Options struct {
+	Key         string // TASALIO_KEY. The project's secret key, tsl_sk_…
+	Host        string // TASALIO_HOST. Default https://in.tasalio.com
+	Enabled     *bool  // TASALIO_ENABLED. Default true
+	Debug       bool   // TASALIO_DEBUG
+	Release     string // TASALIO_RELEASE. Detected when unset
+	Environment string // TASALIO_ENVIRONMENT. Default production
+	Service     string // TASALIO_SERVICE. Default the executable's name
+
+	Errors, Events, Logs, Traces *bool // Default true
+
+	ErrorSampleRate  *float64 // Default 1, random per occurrence
+	EventSampleRate  *float64 // Default 1, deterministic per person
+	TracesSampleRate *float64 // TASALIO_TRACES_SAMPLE_RATE. Default 1
+
+	FlushAt           int // Default 100
+	FlushIntervalMs   int // Default 5000
+	MaxQueueSize      int // Default 1000
+	RequestTimeoutMs  int // Default 10000
+	ShutdownTimeoutMs int // Default 2000
+
+	SendDefaultPii bool
+	RedactedKeys   []string          // Added to the built-in list
+	IgnoreErrors   []string          // Substrings, or /patterns/, matched against type and message
+	Tags           map[string]string // Tags every scope starts with, kept by Reset
+
+	// Hooks get the wire item and return it, changed or not, or nil to drop it.
+	BeforeSend, BeforeTrack, BeforeBreadcrumb, BeforeSendLog, BeforeSendSpan func(map[string]any) map[string]any
+
+	TracePropagationTargets []string // Hosts that get traceparent and baggage on outgoing requests
+
+	LogLevel  slog.Level        // The lowest slog level sent as a log. Default Info
+	Logger    *slog.Logger      // Where the SDK writes its own messages. Default slog.Default()
+	Transport http.RoundTripper // Default a clone of http.DefaultTransport
+}
+    Options configure a Client. Fields left zero take their default; pointer
+    fields exist where the default is not the zero value. Use Ptr to set them.
+
+type SpanData struct {
+	TraceID, SpanID, ParentSpanID, Name string
+	Kind                                int
+	Failed                              bool
+	Start, End                          time.Time
+	Attributes                          map[string]any
+}
+    SpanData is a finished span from another tracer. The otel module sends
+    OpenTelemetry spans with it.
+
+== github.com/tasalio/go/gin
+package tasaliogin // import "github.com/tasalio/go/gin"
+
+Package tasaliogin connects Gin to Tasalio with one line:
+r.Use(tasaliogin.New()).
+
+FUNCTIONS
+
+func New(client ...*tasalio.Client) gin.HandlerFunc
+    New returns Gin middleware that gives each request a fresh scope from
+    its headers and cookies, a SERVER span named by its route, reports a
+    panic before Gin's recovery sees it, and reports the errors a handler
+    attached with c.Error when the response is a 5xx. Without a client it uses
+    tasalio.Default().
+
+== github.com/tasalio/go/echo
+package tasalioecho // import "github.com/tasalio/go/echo"
+
+Package tasalioecho connects Echo v5 to Tasalio with one line:
+e.Use(tasalioecho.New()). Echo v4 is github.com/tasalio/go/echo4.
+
+FUNCTIONS
+
+func New(client ...*tasalio.Client) echo.MiddlewareFunc
+    New returns Echo middleware that gives each request a fresh scope from
+    its headers and cookies, a SERVER span named by its route, reports a panic
+    before Echo's recovery sees it, and reports an error a handler returns when
+    it becomes a 5xx. Without a client it uses tasalio.Default().
+
+== github.com/tasalio/go/echo4
+package tasalioecho // import "github.com/tasalio/go/echo4"
+
+Package tasalioecho connects Echo v4 to Tasalio with one line:
+e.Use(tasalioecho.New()). Echo v5 is github.com/tasalio/go/echo.
+
+FUNCTIONS
+
+func New(client ...*tasalio.Client) echo.MiddlewareFunc
+    New returns Echo middleware that gives each request a fresh scope from
+    its headers and cookies, a SERVER span named by its route, reports a panic
+    before Echo's recovery sees it, and reports an error a handler returns when
+    it becomes a 5xx. Without a client it uses tasalio.Default().
+
+== github.com/tasalio/go/fiber
+package tasaliofiber // import "github.com/tasalio/go/fiber"
+
+Package tasaliofiber connects Fiber v3 to Tasalio with one line:
+app.Use(tasaliofiber.New()). Fiber v2 is github.com/tasalio/go/fiber2.
+
+FUNCTIONS
+
+func New(client ...*tasalio.Client) fiber.Handler
+    New returns Fiber middleware that gives each request a fresh scope from
+    its headers and cookies, a SERVER span named by its route, reports a panic
+    before Fiber's recover middleware sees it, and reports an error a handler
+    returns when it becomes a 5xx. Handlers reach the scope through c.Context().
+    Without a client it uses tasalio.Default().
+
+== github.com/tasalio/go/fiber2
+package tasaliofiber // import "github.com/tasalio/go/fiber2"
+
+Package tasaliofiber connects Fiber v2 to Tasalio with one line:
+app.Use(tasaliofiber.New()). Fiber v3 is github.com/tasalio/go/fiber.
+
+FUNCTIONS
+
+func New(client ...*tasalio.Client) fiber.Handler
+    New returns Fiber middleware that gives each request a fresh scope from
+    its headers and cookies, a SERVER span named by its route, reports a
+    panic before Fiber's recover middleware sees it, and reports an error a
+    handler returns when it becomes a 5xx. Handlers reach the scope through
+    c.UserContext(). Without a client it uses tasalio.Default().
+
+== github.com/tasalio/go/otel
+package tasaliootel // import "github.com/tasalio/go/otel"
+
+Package tasaliootel adds Tasalio to an existing OpenTelemetry tracer provider.
+
+FUNCTIONS
+
+func Register(tp *sdktrace.TracerProvider, client ...*tasalio.Client)
+    Register adds Tasalio's span processor to tp: every span gets user.id,
+    device.id and session.id from the Tasalio scope in its context, and every
+    sampled span is sent through the client. Errors and logs then carry
+    OpenTelemetry's trace ids, and the built-in tracer stops sending spans of
+    its own. Put tasalio.Middleware outside otelhttp so the scope exists when
+    the server span starts. Without a client it uses tasalio.Default().
+
+== github.com/tasalio/go/zap
+package tasaliozap // import "github.com/tasalio/go/zap"
+
+Package tasaliozap sends zap logs to Tasalio: zap.New(zapcore.NewTee(yourCore,
+tasaliozap.Core())).
+
+FUNCTIONS
+
+func Core(client ...*tasalio.Client) zapcore.Core
+    Core sends entries at the client's LogLevel (default Info) and above to
+    Tasalio as logs; an Error entry with a zap.Error field is also sent as an
+    error. zap carries no context, so add one as a field, zap.Any("ctx", ctx),
+    to link a record to its request's trace and person. Without a client it uses
+    tasalio.Default().
+
+== github.com/tasalio/go/zerolog
+package tasaliozerolog // import "github.com/tasalio/go/zerolog"
+
+Package tasaliozerolog sends zerolog logs to Tasalio:
+zerolog.New(zerolog.MultiLevelWriter(os.Stderr, tasaliozerolog.Writer())).
+
+FUNCTIONS
+
+func Writer(client ...*tasalio.Client) zerolog.LevelWriter
+    Writer sends records at the client's LogLevel (default Info) and above to
+    Tasalio as logs; an error-level record with an "error" field is also sent as
+    an error. zerolog hands writers no context, so these records carry no trace
+    or person. Without a client it uses tasalio.Default().
+

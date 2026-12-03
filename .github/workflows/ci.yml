@@ -4,22 +4,84 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+env:
+  GOTOOLCHAIN: local
+  MODULES: gin echo echo4 fiber fiber2 otel zap zerolog
+
 jobs:
-  test:
+  core:
+    name: core (Go ${{ matrix.go }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.26', '1.27']
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - run: go vet ./...
+      - name: unit tests, spec fixtures, fault injection and the goroutine-leak check
+        shell: bash
+        run: go test -count=1 $([ "$RUNNER_OS" = Windows ] || echo -race) ./...
+      - name: benchmarks build and run
+        run: go test -run '^$' -bench . -benchtime 100x ./...
+
+  modules:
+    name: integrations (Go ${{ matrix.go }}, frameworks at ${{ matrix.frameworks }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        go: [stable, oldstable]
+        include:
+          - { go: '1.26', frameworks: floor }
+          - { go: '1.27', frameworks: latest }
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: '**/go.sum'
+      - name: vet and race-test every integration module
+        run: |
+          for m in $MODULES; do
+            (cd $m
+             if [ "${{ matrix.frameworks }}" = latest ]; then
+               go get $(go list -m -f '{{if not (or .Indirect .Main)}}{{.Path}}@latest{{end}}' all | grep -v '^github.com/tasalio/') >/dev/null
+             fi
+             go vet ./... && go test -race -count=1 ./...) || exit 1
+          done
+
+  pinned-core:
+    name: integrations build against the core version they require
+    runs-on: ubuntu-latest
+    env:
+      GOPRIVATE: github.com/tasalio
+      GOFLAGS: -mod=mod
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: false
+      - run: git config --global url."https://x-access-token:${{ github.token }}@github.com/tasalio/".insteadOf "https://github.com/tasalio/"
+      - run: for m in $MODULES; do (cd $m && go mod edit -dropreplace github.com/tasalio/go && go build ./...) || exit 1; done
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+          cache-dependency-path: '**/go.sum'
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-      - name: vet and test every module, fixtures included
-        run: for m in . gin echo otel zap zerolog; do [ -d $m ] || continue; (cd $m && go vet ./... && go test -race -count=1 ./...) || exit 1; done
-      - run: for m in . gin echo otel zap zerolog; do (cd $m && go run honnef.co/go/tools/cmd/staticcheck@latest ./...) || exit 1; done
+      - run: for m in . $MODULES; do (cd $m && go run honnef.co/go/tools/cmd/staticcheck@latest ./...) || exit 1; done
+      - name: public API matches api.txt
+        run: bin/api > /tmp/api.txt && diff -u api.txt /tmp/api.txt
 
   spec:
     runs-on: ubuntu-latest
