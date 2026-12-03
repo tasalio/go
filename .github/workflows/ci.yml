@@ -8,15 +8,15 @@ jobs:
       matrix:
         go: [stable, oldstable]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: '**/go.sum'
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - name: vet and test every module, fixtures included
         run: for m in . gin echo otel zap zerolog; do [ -d $m ] || continue; (cd $m && go vet ./... && go test -race -count=1 ./...) || exit 1; done
-      - run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      - run: for m in . gin echo otel zap zerolog; do (cd $m && go run honnef.co/go/tools/cmd/staticcheck@latest ./...) || exit 1; done
 
   spec-and-e2e:
     runs-on: ubuntu-latest
@@ -24,20 +24,20 @@ jobs:
       SPEC_TOKEN: ${{ secrets.SPEC_TOKEN }}
       MOCK: http://localhost:4318
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - if: env.SPEC_TOKEN == ''
         run: echo "::warning::SPEC_TOKEN is not set, so the spec check and the e2e apps are skipped. Add a token with read access to tasalio/spec."
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: env.SPEC_TOKEN != ''
         with:
           repository: tasalio/spec
           token: ${{ secrets.SPEC_TOKEN }}
           path: .spec
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         if: env.SPEC_TOKEN != ''
         with:
           node-version: 22
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         if: env.SPEC_TOKEN != ''
         with:
           go-version: stable
