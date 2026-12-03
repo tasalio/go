@@ -74,7 +74,8 @@ func (m *mock) RoundTrip(req *http.Request) (*http.Response, error) {
 		if status == 0 {
 			status = 200
 		}
-		return reply(status, m.config, nil), nil
+		cfg, _ := json.Marshal(m.config)
+		return reply(status, json.RawMessage(strings.ReplaceAll(string(cfg), `"$lib"`, `"`+lib+`"`)), nil), nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

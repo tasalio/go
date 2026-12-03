@@ -647,7 +647,7 @@ func (c *Client) loadConfig() {
 		ErrorSampleRate  *float64        `json:"error_sample_rate"`
 		EventSampleRate  *float64        `json:"event_sample_rate"`
 		TracesSampleRate *float64        `json:"traces_sample_rate"`
-		MinSDKVersion    string          `json:"min_sdk_version"`
+		MinSDKVersion    any             `json:"min_sdk_version"`
 	}
 	if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&cfg) != nil {
 		return
@@ -656,9 +656,10 @@ func (c *Client) loadConfig() {
 	if cfg.Enabled != nil && !*cfg.Enabled {
 		n.enabled = false
 	}
-	if cfg.MinSDKVersion != "" && older(Version, cfg.MinSDKVersion) {
+	minimum, _ := cfg.MinSDKVersion.(map[string]any)
+	if v, _ := minimum[lib].(string); v != "" && older(Version, v) {
 		n.enabled = false
-		c.warn("min-sdk", fmt.Sprintf("this SDK (%s) is older than the project allows (%s); nothing is sent. Upgrade github.com/tasalio/go", Version, cfg.MinSDKVersion))
+		c.warn("min-sdk", fmt.Sprintf("this SDK (%s) is older than the project allows (%s); nothing is sent. Upgrade github.com/tasalio/go", Version, minimum[lib]))
 	}
 	for k, v := range cfg.Services {
 		switch k {
