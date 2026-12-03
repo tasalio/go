@@ -370,7 +370,7 @@ func (s *sender) post(path string, body []byte, deadline time.Time) (status int,
 	}
 	ctx, cancel := context.WithDeadline(internal, deadline)
 	defer cancel()
-	header := http.Header{"Content-Type": {"application/json"}, "X-Tasalio-Key": {s.c.key}, "User-Agent": {""}}
+	header := http.Header{"Content-Type": {"application/json"}, "X-Tasalio-Key": {s.c.key}, "User-Agent": {userAgent}}
 	if len(body) > 1024 && !s.plain {
 		var z bytes.Buffer
 		w := gzip.NewWriter(&z)
@@ -625,7 +625,7 @@ func (c *Client) loadConfig() {
 	if err != nil {
 		return
 	}
-	req.Header = http.Header{"X-Tasalio-Key": {c.key}, "User-Agent": {""}}
+	req.Header = http.Header{"X-Tasalio-Key": {c.key}, "User-Agent": {userAgent}}
 	res, err := c.rt.RoundTrip(req)
 	if err != nil {
 		c.debug("config could not be read: " + err.Error())
@@ -767,7 +767,7 @@ func (c *Client) ping(token, status, run, body string) {
 	if err != nil {
 		return
 	}
-	req.Header = http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "User-Agent": {""}}
+	req.Header = http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "User-Agent": {userAgent}}
 	res, err := c.rt.RoundTrip(req)
 	if err != nil {
 		c.warn("heartbeat", "a heartbeat ping failed: "+err.Error())

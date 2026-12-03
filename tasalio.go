@@ -21,6 +21,7 @@ const Version = "0.1.0"
 const (
 	lib         = "tasalio-go"
 	specVersion = "1.0.0"
+	userAgent   = lib + "/" + Version
 )
 
 // Options configure a Client. Fields left zero take their default; pointer fields

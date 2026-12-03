@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tasalio/go"
 )
@@ -101,5 +103,35 @@ func TestPanicIsReportedAndPassedOn(t *testing.T) {
 	frames := ex["stack"].([]any)
 	if ex["value"] != "boom" || !strings.Contains(fmt.Sprint(frames[len(frames)-1]), "TestPanicIsReportedAndPassedOn") {
 		t.Errorf("panic not reported at its site: %v", ex)
+	}
+}
+
+type agents struct {
+	mu   sync.Mutex
+	seen map[string]string
+}
+
+func (a *agents) RoundTrip(r *http.Request) (*http.Response, error) {
+	a.mu.Lock()
+	a.seen[r.URL.Path] = r.Header.Get("User-Agent")
+	a.mu.Unlock()
+	return &http.Response{StatusCode: 202, Body: io.NopCloser(strings.NewReader("{}")), Header: http.Header{}}, nil
+}
+
+func TestEveryRequestNamesTheSDK(t *testing.T) {
+	rt := &agents{seen: map[string]string{}}
+	c := tasalio.New(tasalio.Options{Key: "tsl_sk_x", Host: "https://ingest.test", Transport: rt})
+	ctx := context.Background()
+	c.CaptureException(ctx, errors.New("boom"))
+	c.Track(ctx, "signed_up", nil)
+	c.Logger().Info("hello")
+	c.StartSpan(ctx, "work", func(context.Context) error { return nil })
+	c.CheckIn(ctx, "nightly", "ok", "")
+	c.Close(5 * time.Second)
+	want := "tasalio-go/" + tasalio.Version
+	for _, path := range []string{"/v1/config", "/v1/errors", "/v1/batch", "/v1/logs", "/v1/traces", "/v1/check-ins/nightly"} {
+		if got, ok := rt.seen[path]; !ok || got != want {
+			t.Errorf("%s: User-Agent %q, sent %v", path, got, ok)
+		}
 	}
 }
