@@ -3,9 +3,11 @@ package tasalio
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"reflect"
 	"runtime"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -55,12 +58,17 @@ func (c *Client) capturePanic(ctx context.Context, p any) {
 	if set == nil || p == http.ErrAbortHandler {
 		return
 	}
+	site := panicSite(callers())
 	var exs []map[string]any
 	if err, ok := p.(error); ok {
-		exs = c.exceptions(err, callers())
+		if disconnected(err) {
+			c.debug("a panic from a client that went away was not reported: " + err.Error())
+			return
+		}
+		exs = c.exceptions(err, site)
 	} else {
 		ex := map[string]any{"type": "panic", "value": clip(fmt.Sprint(p), 8192)}
-		if fr := c.frames(callers()); len(fr) > 0 {
+		if fr := c.frames(site); len(fr) > 0 {
 			ex["stack"] = fr
 		}
 		exs = []map[string]any{ex}
@@ -68,9 +76,29 @@ func (c *Client) capturePanic(ctx context.Context, p any) {
 	c.report(ctx, set, exs, "panic", false, Call{Unhandled: true})
 }
 
+// disconnected is a write to a client that closed the connection: noise, not a crash.
+func disconnected(err error) bool {
+	if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "broken pipe") || strings.Contains(msg, "connection reset by peer")
+}
+
 func callers() []uintptr {
 	pcs := make([]uintptr, 64)
 	return pcs[:runtime.Callers(2, pcs)]
+}
+
+// panicSite drops the frames above the innermost runtime.gopanic, the recover wrappers,
+// so the stack ends where the panic happened.
+func panicSite(pcs []uintptr) []uintptr {
+	for i, pc := range pcs {
+		if fn := runtime.FuncForPC(pc - 1); fn != nil && fn.Name() == "runtime.gopanic" {
+			return pcs[i+1:]
+		}
+	}
+	return pcs
 }
 
 // chain is err and what it wraps, thrown first, at most five.
@@ -89,6 +117,8 @@ func chain(err error) []error {
 			}
 		case interface{ Unwrap() error }:
 			walk(u.Unwrap())
+		case interface{ Cause() error }:
+			walk(u.Cause())
 		}
 	}
 	walk(err)
@@ -98,7 +128,7 @@ func chain(err error) []error {
 func (c *Client) exceptions(err error, site []uintptr) []map[string]any {
 	var out []map[string]any
 	for i, e := range chain(err) {
-		ex := map[string]any{"type": clip(reflect.TypeOf(e).String(), 256), "value": clip(e.Error(), 8192)}
+		ex := map[string]any{"type": clip(reflect.TypeOf(e).String(), 256), "value": clip(message(e), 8192)}
 		pcs := stackOf(e)
 		if pcs == nil && i == 0 {
 			pcs = site
@@ -111,23 +141,52 @@ func (c *Client) exceptions(err error, site []uintptr) []map[string]any {
 	return out
 }
 
-// stackOf reads a stack an error carries itself: Callers() []uintptr, or pkg/errors' StackTrace().
+// message is the error's text without the query and credentials of a URL a *url.Error names.
+func message(e error) string {
+	msg := e.Error()
+	var ue *url.Error
+	if errors.As(e, &ue) {
+		if u, err := url.Parse(ue.URL); err == nil && (u.RawQuery != "" || u.User != nil || u.Fragment != "") {
+			u.RawQuery, u.User, u.Fragment = "", nil, ""
+			msg = strings.ReplaceAll(msg, ue.URL, u.String())
+		}
+	}
+	return msg
+}
+
+// stackOf reads a stack an error carries itself, the way the common error packages expose it:
+// Callers() []uintptr, StackTrace() (pkg/errors), StackFrames() (go-errors), GetStackTracer() (pingcap).
 func stackOf(e error) []uintptr {
 	if s, ok := e.(interface{ Callers() []uintptr }); ok {
 		return s.Callers()
 	}
-	m := reflect.ValueOf(e).MethodByName("StackTrace")
-	if !m.IsValid() || m.Type().NumIn() != 0 || m.Type().NumOut() != 1 || m.Type().Out(0).Kind() != reflect.Slice {
-		return nil
-	}
-	v := m.Call(nil)[0]
-	var pcs []uintptr
-	for i := 0; i < v.Len(); i++ {
-		if f := v.Index(i); f.Kind() == reflect.Uintptr {
-			pcs = append(pcs, uintptr(f.Uint()))
+	v := reflect.ValueOf(e)
+	if m := v.MethodByName("GetStackTracer"); m.IsValid() && m.Type().NumIn() == 0 && m.Type().NumOut() == 1 {
+		if r := m.Call(nil)[0]; r.Kind() != reflect.Interface || !r.IsNil() {
+			v = r
 		}
 	}
-	return pcs
+	for _, name := range []string{"StackTrace", "StackFrames"} {
+		m := v.MethodByName(name)
+		if !m.IsValid() || m.Type().NumIn() != 0 || m.Type().NumOut() != 1 || m.Type().Out(0).Kind() != reflect.Slice {
+			continue
+		}
+		list := m.Call(nil)[0]
+		var pcs []uintptr
+		for i := 0; i < list.Len(); i++ {
+			f := reflect.Indirect(list.Index(i))
+			if f.Kind() == reflect.Struct {
+				if f = f.FieldByName("ProgramCounter"); !f.IsValid() {
+					continue
+				}
+			}
+			if f.Kind() == reflect.Uintptr {
+				pcs = append(pcs, uintptr(f.Uint()))
+			}
+		}
+		return pcs
+	}
+	return nil
 }
 
 var mainModule = func() string {
@@ -138,8 +197,12 @@ var mainModule = func() string {
 }()
 
 func ours(fn string) bool {
-	return strings.HasPrefix(fn, "runtime.") || strings.HasPrefix(fn, "log/slog.") ||
-		strings.HasPrefix(fn, "github.com/tasalio/go.") || strings.HasPrefix(fn, "github.com/tasalio/go/")
+	for _, p := range []string{"runtime.", "log/slog.", "github.com/tasalio/go.", "github.com/tasalio/go/", "go.uber.org/zap", "github.com/rs/zerolog"} {
+		if strings.HasPrefix(fn, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // frames are crash last, at most 50, without the runtime's and the SDK's own.
@@ -173,7 +236,7 @@ func (c *Client) frame(f runtime.Frame) map[string]any {
 	}
 	first, _, _ := strings.Cut(module, "/")
 	inApp := mainModule != "" && (module == mainModule || strings.HasPrefix(module, mainModule+"/")) || module == "main" ||
-		strings.Contains(first, ".") && !strings.Contains(f.File, "/pkg/mod/") && !strings.Contains(f.File, "/vendor/")
+		strings.Contains(first, ".") && !strings.Contains(f.File, "/pkg/mod/") && !strings.Contains(f.File, "/vendor/") && !strings.Contains(f.File, "@v")
 	out := map[string]any{"file": clip(f.File, 512), "line": f.Line, "function": clip(function, 512), "module": clip(module, 512), "in_app": inApp}
 	if inApp {
 		if lines := source(f.File); f.Line > 0 && f.Line <= len(lines) {
@@ -333,7 +396,7 @@ func (c *Client) request(r *http.Request) map[string]any {
 	}
 	headers := map[string]any{}
 	for k, v := range r.Header {
-		if len(headers) < 50 && !c.redacted(k) {
+		if len(headers) < 50 && !c.redacted(k) && (c.o.SendDefaultPii || !personal(k)) {
 			headers[clip(k, 128)] = clip(strings.Join(v, ", "), 1024)
 		}
 	}
@@ -342,6 +405,17 @@ func (c *Client) request(r *http.Request) map[string]any {
 		path = r.URL.Path
 	}
 	return map[string]any{"method": r.Method, "url": clip(scheme+"://"+r.Host+path, 1024), "headers": headers}
+}
+
+// personal is a header that names the visitor's address, left out unless SendDefaultPii.
+func personal(header string) bool {
+	h := strings.ToLower(header)
+	for _, s := range []string{"forwarded", "-ip", "remote-", "via", "-user", "cookie"} {
+		if strings.Contains(h, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // repeat is true for the same error from the same actor within two seconds of its first sighting.

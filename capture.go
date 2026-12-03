@@ -11,6 +11,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -224,10 +225,15 @@ func (c *Client) walk(v any, depth int, budget *int) (out any) {
 	return c.walk(y, depth, budget)
 }
 
-// hook runs a before* hook once. A panic or nil drops the record.
+// hook runs a before* hook once. A panic or nil drops the record, and so does a record the
+// hook itself made by calling the SDK, which would otherwise recurse until the stack runs out.
 func (c *Client) hook(fn func(map[string]any) map[string]any, item map[string]any, name string) (out map[string]any) {
 	if fn == nil {
 		return item
+	}
+	if inHook() {
+		c.warn("hook-reentry:"+name, name+" called the SDK; what it sent from inside the hook was dropped")
+		return nil
 	}
 	defer func() {
 		if p := recover(); p != nil {
@@ -236,6 +242,16 @@ func (c *Client) hook(fn func(map[string]any) map[string]any, item map[string]an
 		}
 	}()
 	return fn(item)
+}
+
+func inHook() bool {
+	pcs := make([]uintptr, 32)
+	for _, pc := range pcs[:runtime.Callers(3, pcs)] {
+		if fn := runtime.FuncForPC(pc - 1); fn != nil && fn.Name() == "github.com/tasalio/go.(*Client).hook" {
+			return true
+		}
+	}
+	return false
 }
 
 // Track sends an event. Names starting with $ are reserved for the SDKs.
@@ -324,9 +340,11 @@ func (c *Client) Identify(ctx context.Context, userID string, set, setOnce map[s
 		c.q.count("invalid", "identify", 1)
 		return
 	}
-	s.mu.Lock()
-	s.user = id
-	s.mu.Unlock()
+	if s != c.base {
+		s.mu.Lock()
+		s.user = id
+		s.mu.Unlock()
+	}
 	c.identify(id, device, set, setOnce, nil)
 }
 
