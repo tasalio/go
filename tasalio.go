@@ -3,6 +3,7 @@ package tasalio
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"os"
@@ -57,8 +58,9 @@ type Options struct {
 
 	TracePropagationTargets []string // Hosts that get traceparent and baggage on outgoing requests
 
+	LogLevel  slog.Level        // The lowest slog level sent as a log. Default Info
 	Logger    *slog.Logger      // Where the SDK writes its own messages. Default slog.Default()
-	Transport http.RoundTripper // Default http.DefaultTransport
+	Transport http.RoundTripper // Default a clone of http.DefaultTransport
 }
 
 // Ptr returns a pointer to v, for the pointer fields of Options.
@@ -134,7 +136,13 @@ func (c *Client) ms(v int, def int) time.Duration {
 }
 
 func detectRelease() string {
-	for _, name := range []string{"TASALIO_RELEASE", "VERCEL_GIT_COMMIT_SHA", "CF_PAGES_COMMIT_SHA", "RENDER_GIT_COMMIT", "RAILWAY_GIT_COMMIT_SHA", "FLY_IMAGE_REF", "HEROKU_SLUG_COMMIT", "GITHUB_SHA", "CI_COMMIT_SHA"} {
+	for _, name := range []string{"TASALIO_RELEASE", "VERCEL_GIT_COMMIT_SHA", "CF_PAGES_COMMIT_SHA", "RENDER_GIT_COMMIT", "RAILWAY_GIT_COMMIT_SHA",
+		"HEROKU_BUILD_COMMIT", "HEROKU_SLUG_COMMIT", "SOURCE_VERSION", "CODEBUILD_RESOLVED_SOURCE_VERSION", "COMMIT_REF", "GITHUB_SHA", "CI_COMMIT_SHA"} {
+		if name == "GITHUB_SHA" {
+			if v := pullRequestHead(); v != "" {
+				return v
+			}
+		}
 		if v := env(name); v != "" {
 			return v
 		}
@@ -147,6 +155,22 @@ func detectRelease() string {
 		}
 	}
 	return ""
+}
+
+// pullRequestHead is the head commit of a GitHub Actions pull request run, whose GITHUB_SHA is a merge commit.
+func pullRequestHead() string {
+	if !strings.HasPrefix(env("GITHUB_EVENT_NAME"), "pull_request") {
+		return ""
+	}
+	b, err := os.ReadFile(env("GITHUB_EVENT_PATH"))
+	if err != nil {
+		return ""
+	}
+	var ev struct {
+		PullRequest struct{ Head struct{ Sha string } } `json:"pull_request"`
+	}
+	_ = json.Unmarshal(b, &ev)
+	return ev.PullRequest.Head.Sha
 }
 
 // The package-level functions use the default client.
@@ -196,6 +220,7 @@ func RoundTripper(base http.RoundTripper) http.RoundTripper {
 func SlogHandler(next slog.Handler) slog.Handler       { return &slogHandler{next: next} }
 func Go(ctx context.Context, fn func(context.Context)) { Default().Go(ctx, fn) }
 func Flush(timeout time.Duration) bool                 { return Default().Flush(timeout) }
+func FlushWithContext(ctx context.Context) bool        { return Default().FlushWithContext(ctx) }
 func Close(timeout time.Duration) bool                 { return Default().Close(timeout) }
 
 // Recover reports a panic and panics on with the same value. Defer it directly:
@@ -208,7 +233,7 @@ func Recover(ctx context.Context) {
 
 func serviceName() string {
 	if len(os.Args) > 0 {
-		return filepath.Base(os.Args[0])
+		return strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
 	}
 	return "go"
 }

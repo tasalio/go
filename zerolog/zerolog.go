@@ -15,7 +15,7 @@ import (
 	tasalio "github.com/tasalio/go"
 )
 
-// Writer sends records at Info and above to Tasalio as logs; an error-level record with an
+// Writer sends records at the client's LogLevel (default Info) and above to Tasalio as logs; an error-level record with an
 // "error" field is also sent as an error. zerolog hands writers no context, so these records
 // carry no trace or person. Without a client it uses tasalio.Default().
 func Writer(client ...*tasalio.Client) zerolog.LevelWriter {
@@ -39,12 +39,21 @@ func (w writer) WriteLevel(l zerolog.Level, p []byte) (int, error) {
 	if l == zerolog.NoLevel {
 		l, _ = zerolog.ParseLevel(fmt.Sprint(m[zerolog.LevelFieldName]))
 	}
-	if l < zerolog.InfoLevel || l == zerolog.NoLevel || l == zerolog.Disabled {
+	if l == zerolog.NoLevel || l == zerolog.Disabled || l < zerolog.DebugLevel {
 		return len(p), nil
 	}
 	level := slog.Level(min(int(l)-1, 3) * 4)
+	if !w.h.Enabled(context.Background(), level) {
+		return len(p), nil
+	}
 	msg, _ := m[zerolog.MessageFieldName].(string)
-	r := slog.NewRecord(time.Now(), level, msg, 0)
+	at := time.Now()
+	if ts, ok := m[zerolog.TimestampFieldName].(string); ok {
+		if t, err := time.Parse(zerolog.TimeFieldFormat, ts); err == nil {
+			at = t
+		}
+	}
+	r := slog.NewRecord(at, level, msg, 0)
 	for k, v := range m {
 		switch k {
 		case zerolog.LevelFieldName, zerolog.MessageFieldName, zerolog.TimestampFieldName:

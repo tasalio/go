@@ -55,5 +55,5 @@ func (p processor) OnEnd(s sdktrace.ReadOnlySpan) {
 		Name: s.Name(), Kind: int(s.SpanKind()), Failed: s.Status().Code == codes.Error, Start: s.StartTime(), End: s.EndTime(), Attributes: attrs})
 }
 
-func (p processor) Shutdown(context.Context) error   { return nil }
-func (p processor) ForceFlush(context.Context) error { p.c.Flush(0); return nil }
+func (p processor) Shutdown(ctx context.Context) error   { p.c.FlushWithContext(ctx); return nil }
+func (p processor) ForceFlush(ctx context.Context) error { p.c.FlushWithContext(ctx); return nil }

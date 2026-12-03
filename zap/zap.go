@@ -10,26 +10,38 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-// Core sends entries at Info and above to Tasalio as logs; an Error entry with a zap.Error field
+// Core sends entries at the client's LogLevel (default Info) and above to Tasalio as logs; an Error entry with a zap.Error field
 // is also sent as an error. zap carries no context, so add one as a field, zap.Any("ctx", ctx),
 // to link a record to its request's trace and person. Without a client it uses tasalio.Default().
 func Core(client ...*tasalio.Client) zapcore.Core {
 	if len(client) > 0 && client[0] != nil {
-		return &core{h: client[0].SlogHandler(nil)}
+		return &core{c: client[0], h: client[0].SlogHandler(nil)}
 	}
 	return &core{h: tasalio.SlogHandler(nil)}
 }
 
 type core struct {
+	c      *tasalio.Client
 	h      slog.Handler
 	fields []zapcore.Field
 }
 
-func (c *core) Enabled(l zapcore.Level) bool { return l >= zapcore.InfoLevel }
-func (c *core) Sync() error                  { return nil }
+func (c *core) Enabled(l zapcore.Level) bool {
+	return c.h.Enabled(context.Background(), slog.Level(min(int(l), 3)*4))
+}
+
+// Sync sends what is queued, since apps call it before they exit.
+func (c *core) Sync() error {
+	if c.c != nil {
+		c.c.Flush(0)
+	} else {
+		tasalio.Flush(0)
+	}
+	return nil
+}
 
 func (c *core) With(fields []zapcore.Field) zapcore.Core {
-	return &core{h: c.h, fields: append(slices.Clone(c.fields), fields...)}
+	return &core{c: c.c, h: c.h, fields: append(slices.Clone(c.fields), fields...)}
 }
 
 func (c *core) Check(e zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
