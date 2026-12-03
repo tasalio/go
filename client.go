@@ -245,7 +245,7 @@ func (c *Client) Flush(timeout time.Duration) bool {
 }
 
 // FlushWithContext is Flush bounded by ctx instead of a timeout.
-func (c *Client) FlushWithContext(ctx context.Context) (ok bool) {
+func (c *Client) FlushWithContext(ctx context.Context) bool {
 	if c.inert {
 		return true
 	}

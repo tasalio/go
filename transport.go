@@ -533,6 +533,7 @@ func (s *sender) send(ctx context.Context, l *lane, chunk []*entry) (out outcome
 			s.billed = s.billed || d.billing
 			s.hold(d.cats, d.wait, false)
 			s.mu.Unlock()
+			s.c.debug(fmt.Sprintf("%s answered %d; %v held", l.path, status, d.cats))
 			if first {
 				s.c.error("billing", "the monthly cap was reached ("+d.code+"); sending pauses and is retried every six hours at most")
 			}
@@ -562,6 +563,7 @@ func (s *sender) send(ctx context.Context, l *lane, chunk []*entry) (out outcome
 		s.mu.Lock()
 		s.hold(l.cats, d.wait, true)
 		s.mu.Unlock()
+		s.c.debug(fmt.Sprintf("%s failed (%d); %d record(s) kept for a later retry", l.path, status, len(chunk)))
 		return wait, false
 	}
 }
