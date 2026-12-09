@@ -113,12 +113,12 @@ type agents struct {
 
 func (a *agents) RoundTrip(r *http.Request) (*http.Response, error) {
 	a.mu.Lock()
-	a.seen[r.URL.Path] = r.Header.Get("User-Agent")
+	a.seen[r.URL.Path] = r.Header.Get("User-Agent") + " | " + r.Header.Get("Authorization") + r.Header.Get("X-Tasalio-Key")
 	a.mu.Unlock()
 	return &http.Response{StatusCode: 202, Body: io.NopCloser(strings.NewReader("{}")), Header: http.Header{}}, nil
 }
 
-func TestEveryRequestNamesTheSDK(t *testing.T) {
+func TestEveryRequestNamesTheSDKAndOnlyIngestRequestsCarryTheKeyAsABearerToken(t *testing.T) {
 	rt := &agents{seen: map[string]string{}}
 	c := tasalio.New(tasalio.Options{Key: "tsl_sk_x", Host: "https://ingest.test", Transport: rt})
 	ctx := context.Background()
@@ -128,10 +128,13 @@ func TestEveryRequestNamesTheSDK(t *testing.T) {
 	c.StartSpan(ctx, "work", func(context.Context) error { return nil })
 	c.CheckIn(ctx, "nightly", "ok", "")
 	c.Close(5 * time.Second)
-	want := "tasalio-go/" + tasalio.Version
 	for _, path := range []string{"/v1/config", "/v1/errors", "/v1/batch", "/v1/logs", "/v1/traces", "/v1/check-ins/nightly"} {
+		want := "tasalio-go/" + tasalio.Version + " | Bearer tsl_sk_x"
+		if path == "/v1/check-ins/nightly" {
+			want = "tasalio-go/" + tasalio.Version + " | "
+		}
 		if got, ok := rt.seen[path]; !ok || got != want {
-			t.Errorf("%s: User-Agent %q, sent %v", path, got, ok)
+			t.Errorf("%s: User-Agent | key %q, sent %v", path, got, ok)
 		}
 	}
 }

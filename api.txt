@@ -13,7 +13,7 @@ const (
 )
     Span kinds, as OTLP numbers them.
 
-const Version = "0.1.1"
+const Version = "0.2.0"
     Version is the SDK version sent as $lib_version.
 
 

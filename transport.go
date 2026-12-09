@@ -374,7 +374,7 @@ func (s *sender) post(ctx context.Context, path string, body []byte) (status int
 	}()
 	ctx, cancel := context.WithTimeout(context.WithValue(ctx, internalKey{}, true), s.c.timeout)
 	defer cancel()
-	header := http.Header{"Content-Type": {"application/json"}, "X-Tasalio-Key": {s.c.key}, "User-Agent": {userAgent}}
+	header := http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + s.c.key}, "User-Agent": {userAgent}}
 	if len(body) > 1024 && !s.plain {
 		var z bytes.Buffer
 		w := gzip.NewWriter(&z)
@@ -652,7 +652,7 @@ func (c *Client) loadConfig() {
 	if err != nil {
 		return
 	}
-	req.Header = http.Header{"X-Tasalio-Key": {c.key}, "User-Agent": {userAgent}}
+	req.Header = http.Header{"Authorization": {"Bearer " + c.key}, "User-Agent": {userAgent}}
 	res, err := c.rt.RoundTrip(req)
 	if err != nil {
 		c.debug("config could not be read: " + err.Error())
