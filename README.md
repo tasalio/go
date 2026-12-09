@@ -161,7 +161,7 @@ tasalio.CheckIn(ctx, token, "start", runID)             // or "ok", "fail", an e
 
 **Consent.** Backend services keep no visitor storage, so there is nothing to consent to here: the browser SDK decides, and the server follows the device and session it was sent.
 
-**Check the setup.** `TASALIO_KEY=tsl_sk_… go run github.com/tasalio/go/cmd/verify` sends a test error, event, log and span (and a heartbeat to `TASALIO_HEARTBEAT`), prints every answer, and exits 1 when something was refused or not sent at all (no key, `TASALIO_ENABLED=false`, or a public key for the log and span).
+**Check the setup.** `TASALIO_KEY=tsl_sk_… go run github.com/tasalio/go/cmd/verify` sends a test error, event, log and span (and a heartbeat to `TASALIO_HEARTBEAT`), prints every answer, and exits 1 when something was refused or not sent (no key, `TASALIO_ENABLED=false`, or a public key for the log and span); its last line says which.
 
 ## Options
 

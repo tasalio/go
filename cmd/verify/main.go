@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,7 +59,13 @@ func main() {
 	case !ok:
 		fmt.Println("FAILED: not everything was accepted; the lines above say why")
 	case len(missing) == 4:
-		fmt.Println("FAILED: nothing was sent: TASALIO_KEY is not set, or TASALIO_ENABLED is false")
+		why := "the lines above say why"
+		if enabled, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("TASALIO_ENABLED"))); err == nil && !enabled {
+			why = "Tasalio is switched off (TASALIO_ENABLED is false)"
+		} else if strings.TrimSpace(os.Getenv("TASALIO_KEY")) == "" {
+			why = "the key is missing, set TASALIO_KEY"
+		}
+		fmt.Println("FAILED: nothing was sent:", why)
 	case len(missing) > 0:
 		fmt.Printf("FAILED: not sent: %s; the lines above say why\n", strings.Join(missing, ", "))
 	default:

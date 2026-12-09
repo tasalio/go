@@ -29,10 +29,11 @@ func TestVerifySaysOKOnlyWhenEverySignalWasAccepted(t *testing.T) {
 		code int
 		last string
 	}{
-		"a secret key": {[]string{"TASALIO_KEY=tsl_sk_test"}, 0, "OK: the error, event, log and span were accepted"},
-		"no key":       {[]string{"TASALIO_KEY="}, 1, "FAILED: nothing was sent: TASALIO_KEY is not set, or TASALIO_ENABLED is false"},
-		"switched off": {[]string{"TASALIO_KEY=tsl_sk_test", "TASALIO_ENABLED=false"}, 1, "FAILED: nothing was sent: TASALIO_KEY is not set, or TASALIO_ENABLED is false"},
-		"a public key": {[]string{"TASALIO_KEY=tsl_pk_test"}, 1, "FAILED: not sent: log, span; the lines above say why"},
+		"a secret key":         {[]string{"TASALIO_KEY=tsl_sk_test"}, 0, "OK: the error, event, log and span were accepted"},
+		"no key":               {[]string{"TASALIO_KEY="}, 1, "FAILED: nothing was sent: the key is missing, set TASALIO_KEY"},
+		"switched off":         {[]string{"TASALIO_KEY=tsl_sk_test", "TASALIO_ENABLED=false"}, 1, "FAILED: nothing was sent: Tasalio is switched off (TASALIO_ENABLED is false)"},
+		"switched off, no key": {[]string{"TASALIO_KEY=", "TASALIO_ENABLED=0"}, 1, "FAILED: nothing was sent: Tasalio is switched off (TASALIO_ENABLED is false)"},
+		"a public key":         {[]string{"TASALIO_KEY=tsl_pk_test"}, 1, "FAILED: not sent: log, span; the lines above say why"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0])
