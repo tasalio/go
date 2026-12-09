@@ -49,7 +49,7 @@ go get github.com/tasalio/go
 
 **Support policy.** The Go releases still in upstream support, today Go 1.26 and 1.27; every module's `go` line is the older one, and CI tests both on Linux, macOS and Windows. Framework modules support the last two majors where a framework has two (Echo v5 and v4, Fiber v3 and v2), and CI tests each at its oldest supported release and its latest: Gin 1.10, Echo 5.0 and 4.12, Fiber 3.0 and 2.52, zap 1.26, zerolog 1.32, OpenTelemetry 1.30.
 
-**Stability.** Before 1.0, a minor release may change the API, and the changelog lists every change under "Breaking". From 1.0, a breaking change only comes with a new major module path (`/v2`). The integration modules share the core's version. `api.txt` holds the public API, and CI fails when it changes by accident.
+**Stability.** Before 1.0, a minor release may change the API, and the [changelog](https://github.com/tasalio/go/blob/main/CHANGELOG.md) lists every change under "Breaking". From 1.0, a breaking change only comes with a new major module path (`/v2`). The integration modules share the core's version. `api.txt` holds the public API, and CI fails when it changes by accident.
 
 ## Setup
 
