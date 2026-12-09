@@ -59,7 +59,6 @@ jobs:
     name: integrations build against the core version they require
     runs-on: ubuntu-latest
     env:
-      GOPRIVATE: github.com/tasalio
       GOFLAGS: -mod=mod
     steps:
       - uses: actions/checkout@v5
@@ -67,7 +66,6 @@ jobs:
         with:
           go-version: '1.26'
           cache: false
-      - run: git config --global url."https://x-access-token:${{ github.token }}@github.com/tasalio/".insteadOf "https://github.com/tasalio/"
       - run: for m in $MODULES; do (cd $m && go mod edit -dropreplace github.com/tasalio/go && go build ./...) || exit 1; done
 
   lint:
@@ -79,30 +77,22 @@ jobs:
           go-version: '1.27'
           cache-dependency-path: '**/go.sum'
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-      - run: for m in . $MODULES; do (cd $m && go run honnef.co/go/tools/cmd/staticcheck@latest ./...) || exit 1; done
+      - run: for m in . $MODULES; do (cd $m && go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...) || exit 1; done
       - name: public API matches api.txt
         run: bin/api > /tmp/api.txt && diff -u api.txt /tmp/api.txt
 
   spec:
     runs-on: ubuntu-latest
-    env:
-      SPEC_TOKEN: ${{ secrets.SPEC_TOKEN }}
     steps:
       - uses: actions/checkout@v5
-      - if: env.SPEC_TOKEN == ''
-        run: echo "::warning::SPEC_TOKEN is not set, so the spec check is skipped. Add a token with read access to tasalio/spec."
       - uses: actions/checkout@v5
-        if: env.SPEC_TOKEN != ''
         with:
           repository: tasalio/spec
-          token: ${{ secrets.SPEC_TOKEN }}
           path: .spec
       - uses: actions/setup-node@v5
-        if: env.SPEC_TOKEN != ''
         with:
           node-version: 22
-      - if: env.SPEC_TOKEN != ''
-        run: .spec/bin/sync --check .
+      - run: .spec/bin/sync --check .
 
   sdk-apps-plan:
     runs-on: ubuntu-latest
