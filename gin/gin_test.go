@@ -64,7 +64,7 @@ func TestRouteSpanPanicAndHandlerErrors(t *testing.T) {
 	if strings.Contains(errs, `"value":"not reported"`) {
 		t.Errorf("a 4xx handler error was reported")
 	}
-	for _, want := range []string{`"name":"GET /orders/:id"`, `"name":"GET /boom"`} {
+	for _, want := range []string{`"name":"GET /orders/:id"`, `"name":"GET /boom"`, `"key":"url.path","value":{"stringValue":"/orders/:id"}`} {
 		if !strings.Contains(spans, want) {
 			t.Errorf("spans lack %s: %s", want, spans)
 		}

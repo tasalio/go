@@ -143,15 +143,12 @@ func (c *Client) exceptions(err error, site []uintptr) []map[string]any {
 	return out
 }
 
-// message is the error's text without the query and credentials of a URL a *url.Error names.
+// message is the error's text with the URL a *url.Error names reduced.
 func message(e error) string {
 	msg := e.Error()
 	var ue *url.Error
 	if errors.As(e, &ue) {
-		if u, err := url.Parse(ue.URL); err == nil && (u.RawQuery != "" || u.User != nil || u.Fragment != "") {
-			u.RawQuery, u.User, u.Fragment = "", nil, ""
-			msg = strings.ReplaceAll(msg, ue.URL, u.String())
-		}
+		msg = strings.ReplaceAll(msg, ue.URL, reduceURL(ue.URL))
 	}
 	return msg
 }
@@ -345,8 +342,12 @@ func (c *Client) report(ctx context.Context, set *settings, exs []map[string]any
 	for k, v := range c.cleanMap(call.Context) {
 		extra[k] = v
 	}
-	if route != nil && route() != "" {
-		extra["$route"] = route()
+	rt := ""
+	if route != nil {
+		rt = route()
+	}
+	if rt != "" {
+		extra["$route"] = rt
 	}
 	if len(tags) > 0 {
 		item["tags"] = c.tags(tags)
@@ -358,7 +359,7 @@ func (c *Client) report(ctx context.Context, set *settings, exs []map[string]any
 		item["breadcrumbs"] = crumbs
 	}
 	if req != nil {
-		item["request"] = c.request(req)
+		item["request"] = c.request(req, rt)
 	}
 	if item = c.hook(c.o.BeforeSend, item, "BeforeSend"); item == nil {
 		c.q.count("before_send", "error", 1)
@@ -389,35 +390,6 @@ func (c *Client) tags(in map[string]any) map[string]any {
 		out[clip(k, 32)] = clip(fmt.Sprint(in[k]), 200)
 	}
 	return out
-}
-
-func (c *Client) request(r *http.Request) map[string]any {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	headers := map[string]any{}
-	for k, v := range r.Header {
-		if len(headers) < 50 && !c.redacted(k) && (c.o.SendDefaultPii || !personal(k)) {
-			headers[clip(k, 128)] = clip(strings.Join(v, ", "), 1024)
-		}
-	}
-	path := ""
-	if r.URL != nil {
-		path = r.URL.Path
-	}
-	return map[string]any{"method": r.Method, "url": clip(scheme+"://"+r.Host+path, 1024), "headers": headers}
-}
-
-// personal is a header that names the visitor's address, left out unless SendDefaultPii.
-func personal(header string) bool {
-	h := strings.ToLower(header)
-	for _, s := range []string{"forwarded", "-ip", "remote-", "via", "-user", "cookie"} {
-		if strings.Contains(h, s) {
-			return true
-		}
-	}
-	return false
 }
 
 // repeat is true for the same error from the same actor within two seconds of its first sighting.

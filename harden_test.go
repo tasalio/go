@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -284,19 +285,39 @@ func TestClientDisconnectsAreNotCrashes(t *testing.T) {
 	}
 }
 
-func TestAddressHeadersNeedSendDefaultPii(t *testing.T) {
-	for _, pii := range []bool{false, true} {
-		in := newIngest(t, "ok")
-		c := client(t, in.URL, tasalio.Options{SendDefaultPii: pii})
-		r := httptest.NewRequest("GET", "/", nil)
-		r.Header.Set("X-Forwarded-For", "203.0.113.9")
-		r.Header.Set("X-Real-Ip", "203.0.113.9")
-		r.Header.Set("Accept", "text/html")
-		c.CaptureException(c.ScopeFromRequest(r), errors.New("x"))
-		c.Flush(time.Second)
-		if s := in.sent(); strings.Contains(s, `"X-Forwarded-For":"203`) != pii || !strings.Contains(s, `"Accept":"text/html"`) {
-			t.Errorf("SendDefaultPii %v sent:\n%s", pii, s)
+func TestARequestSendsItsRouteSafeHeadersAndReducedURLs(t *testing.T) {
+	in := newIngest(t, "ok")
+	c := client(t, in.URL, tasalio.Options{})
+	out := &http.Client{Transport: c.RoundTripper(&counting{})}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /orders/{id}", func(w http.ResponseWriter, r *http.Request) {
+		req, _ := http.NewRequestWithContext(r.Context(), "GET", "https://user:pass@api.example.com/v1/charges/ch_3NqLk2Ab9xYz0123?expand=1", nil)
+		if res, err := out.Do(req); err == nil {
+			res.Body.Close()
 		}
+		c.CaptureException(r.Context(), errors.New("x"))
+	})
+	r := httptest.NewRequest("GET", "/orders/48213?token=abc", nil)
+	r.Header.Set("Referer", "https://app.example.com/u/dana@example.com?x=1")
+	r.Header.Set("X-Api-Key", "k1")
+	r.Header.Set("Stripe-Signature", "t=1,v1=2")
+	r.Header.Set("CF-Connecting-IP", "203.0.113.7")
+	c.Middleware(mux).ServeHTTP(httptest.NewRecorder(), r)
+	c.Flush(time.Second)
+	s := in.sent()
+	for _, want := range []string{`"url":"/orders/{id}"`, `"Referer":"https://app.example.com/u/*"`, `"Host":"example.com"`, `"key":"url.path","value":{"stringValue":"/orders/{id}"}`,
+		`"key":"url.full","value":{"stringValue":"https://api.example.com/v1/charges/*"}`, `"message":"GET https://api.example.com/v1/charges/*"`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("sent no %s:\n%s", want, s)
+		}
+	}
+	_, body, _ := strings.Cut(s[strings.Index(s, "/v1/errors "):], " ")
+	var sentErrors struct {
+		Errors []struct{ Request map[string]any }
+	}
+	json.NewDecoder(strings.NewReader(body)).Decode(&sentErrors)
+	if h := fmt.Sprint(sentErrors.Errors[0].Request["headers"]); h != "map[Host:example.com Referer:https://app.example.com/u/*]" {
+		t.Errorf("headers %s", h)
 	}
 }
 

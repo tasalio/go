@@ -274,7 +274,7 @@ func (c *Client) Serve(r *http.Request, route func() string, next func(*http.Req
 		sp = &span{c: c, traceID: s.traceID, spanID: s.rootID, parentID: s.parentID, kind: KindServer, start: time.Now(),
 			recording: s.sampled, root: true, attrs: map[string]any{"http.request.method": r.Method, "server.address": host(r.Host)}}
 		if r.URL != nil {
-			sp.attrs["url.path"] = r.URL.Path
+			sp.attrs["url.path"] = reducePath(r.URL.Path)
 		}
 		c.admit(sp)
 		ctx = context.WithValue(ctx, spanKey{c}, sp)
@@ -298,7 +298,7 @@ func (c *Client) Serve(r *http.Request, route func() string, next func(*http.Req
 			sp.name = r.Method
 			if rt := c.scope(ctx).route(); rt != "" {
 				sp.name += " " + rt
-				sp.attrs["http.route"] = rt
+				sp.attrs["http.route"], sp.attrs["url.path"] = rt, rt
 			}
 			sp.attrs["http.response.status_code"] = status
 			sp.failed = status >= 500
@@ -407,9 +407,7 @@ func (t *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 			return
 		}
 		sp = c.newSpan(ctx, req.Method, KindClient)
-		u := *req.URL
-		u.RawQuery, u.Fragment, u.User = "", "", nil
-		sp.attrs["http.request.method"], sp.attrs["url.full"], sp.attrs["server.address"] = req.Method, u.String(), req.URL.Hostname()
+		sp.attrs["http.request.method"], sp.attrs["url.full"], sp.attrs["server.address"] = req.Method, reduceURL(req.URL.String()), req.URL.Hostname()
 		if c.propagates(req.URL.String(), req.URL.Hostname()) {
 			req = req.Clone(ctx)
 			flags := "00"

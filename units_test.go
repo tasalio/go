@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"reflect"
 	"regexp"
@@ -154,6 +155,50 @@ func TestResponses(t *testing.T) {
 			}
 			if d.billing != c.Billing {
 				t.Errorf("billing %v, want %v", d.billing, c.Billing)
+			}
+		})
+	}
+}
+
+func TestPrivacy(t *testing.T) {
+	var f struct {
+		Cases []struct {
+			Name, Kind     string
+			SendDefaultPii bool
+			RedactedKeys   []string
+			In, Out        json.RawMessage
+		}
+	}
+	fixture(t, "privacy.json", &f)
+	for _, tc := range f.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			var in, out any
+			json.Unmarshal(tc.In, &in)
+			json.Unmarshal(tc.Out, &out)
+			var got any
+			switch tc.Kind {
+			case "headers":
+				c := New(Options{Key: "tsl_sk_x", Host: "https://ingest.test", Transport: &mock{hang: true}, SendDefaultPii: tc.SendDefaultPii, RedactedKeys: tc.RedactedKeys})
+				defer c.Close(0)
+				r := &http.Request{Method: "GET", Header: http.Header{}}
+				for k, v := range in.(map[string]any) {
+					r.Header.Set(k, v.(string))
+				}
+				lower := func(m map[string]any) map[string]any {
+					l := map[string]any{}
+					for k, v := range m {
+						l[strings.ToLower(k)] = v
+					}
+					return l
+				}
+				got, out = lower(c.request(r, "")["headers"].(map[string]any)), lower(out.(map[string]any))
+			case "path":
+				got = (&Client{}).request(&http.Request{URL: &url.URL{Path: in.(string)}}, "")["url"]
+			default:
+				got = reduceURL(in.(string))
+			}
+			if !reflect.DeepEqual(got, out) {
+				t.Errorf("got %v\nwant %v", got, out)
 			}
 		})
 	}
