@@ -113,7 +113,7 @@ type agents struct {
 
 func (a *agents) RoundTrip(r *http.Request) (*http.Response, error) {
 	a.mu.Lock()
-	a.seen[r.URL.Path] = r.Header.Get("User-Agent") + " | " + r.Header.Get("Authorization") + r.Header.Get("X-Tasalio-Key")
+	a.seen[r.URL.Path] = r.Header.Get("User-Agent") + " | " + r.Header.Get("Authorization")
 	a.mu.Unlock()
 	return &http.Response{StatusCode: 202, Body: io.NopCloser(strings.NewReader("{}")), Header: http.Header{}}, nil
 }
