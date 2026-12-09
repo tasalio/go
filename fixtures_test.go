@@ -269,7 +269,7 @@ func (r *run) start(sc scenario) {
 			case "traces":
 				b, _ := v.(bool)
 				o.Traces = &b
-			case "key", "writeKey":
+			case "key":
 				o.Key, _ = v.(string)
 			case "tracesSampleRate", "eventSampleRate":
 				f, _ := v.(float64)
