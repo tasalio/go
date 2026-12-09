@@ -9,15 +9,36 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
+	"strings"
+	"sync"
 	"time"
 
 	tasalio "github.com/tasalio/go"
 )
 
+// accepted records the paths the server answered with a 2xx: a client with no key, or one switched
+// off, closes cleanly without sending anything.
+type accepted struct {
+	sync.Mutex
+	paths map[string]bool
+}
+
+func (a *accepted) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil && res.StatusCode < 300 {
+		a.Lock()
+		a.paths[r.URL.Path] = true
+		a.Unlock()
+	}
+	return res, err
+}
+
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	c := tasalio.New(tasalio.Options{Debug: true, Logger: log, Service: "tasalio-verify"})
+	sent := &accepted{paths: map[string]bool{}}
+	c := tasalio.New(tasalio.Options{Debug: true, Logger: log, Service: "tasalio-verify", TracesSampleRate: tasalio.Ptr(1.0), Transport: sent})
 	ctx := c.EnterScope(context.Background())
 	c.CaptureException(ctx, errors.New("tasalio verify: a test error"))
 	c.Track(ctx, "tasalio_verify", nil)
@@ -26,9 +47,23 @@ func main() {
 	if token := os.Getenv("TASALIO_HEARTBEAT"); token != "" {
 		c.CheckIn(ctx, token, "ok", "")
 	}
-	if !c.Close(15 * time.Second) {
-		fmt.Println("FAILED: not everything was accepted; the lines above say why")
-		os.Exit(1)
+	ok := c.Close(15 * time.Second)
+	var missing []string
+	for _, signal := range [][2]string{{"error", "/v1/errors"}, {"event", "/v1/batch"}, {"log", "/v1/logs"}, {"span", "/v1/traces"}} {
+		if !sent.paths[signal[1]] {
+			missing = append(missing, signal[0])
+		}
 	}
-	fmt.Println("OK: the error, event, log and span were accepted")
+	switch {
+	case !ok:
+		fmt.Println("FAILED: not everything was accepted; the lines above say why")
+	case len(missing) == 4:
+		fmt.Println("FAILED: nothing was sent: TASALIO_KEY is not set, or TASALIO_ENABLED is false")
+	case len(missing) > 0:
+		fmt.Printf("FAILED: not sent: %s; the lines above say why\n", strings.Join(missing, ", "))
+	default:
+		fmt.Println("OK: the error, event, log and span were accepted")
+		return
+	}
+	os.Exit(1)
 }
