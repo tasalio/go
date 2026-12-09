@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/tasalio/go/internal/selftest"
 )
 
 //go:embed spec/contracts/blocked-ids.json spec/contracts/inbound-filter.json spec/contracts/reserved-traits.json
@@ -307,7 +309,7 @@ func (c *Client) Track(ctx context.Context, name string, props map[string]any, c
 	if unit == "" {
 		unit = device
 	}
-	if set.eventRate < 1 && (unit == "" && rand.Float64() >= set.eventRate || unit != "" && fnv(unit) >= set.eventRate) {
+	if set.eventRate < 1 && !selftest.Is(ctx) && (unit == "" && rand.Float64() >= set.eventRate || unit != "" && fnv(unit) >= set.eventRate) {
 		c.q.count("sample_rate", "event", 1)
 		return
 	}

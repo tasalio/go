@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/tasalio/go"
+	"github.com/tasalio/go/internal/selftest"
 )
 
 // ingest is a stub Tasalio that records what it was sent and misbehaves as asked.
@@ -339,5 +340,25 @@ func TestTheSDKKeepsOffTheAppsDefaultTransport(t *testing.T) {
 	c.Track(context.Background(), "x", nil)
 	if !c.Flush(time.Second) || wrapped.n > 0 {
 		t.Errorf("the SDK sent %d requests through the app's DefaultTransport", wrapped.n)
+	}
+}
+
+func TestTheSelfTestContextIsHeldBackByNoSampleRate(t *testing.T) {
+	in := newIngest(t, "")
+	c := client(t, in.URL, tasalio.Options{ErrorSampleRate: tasalio.Ptr(0.0), EventSampleRate: tasalio.Ptr(0.0), TracesSampleRate: tasalio.Ptr(0.0)})
+	for name, ctx := range map[string]context.Context{"sampled_out": context.Background(), "self_test": selftest.Context(context.Background())} {
+		c.CaptureException(ctx, errors.New(name))
+		c.Track(ctx, name, nil)
+		c.StartSpan(ctx, name, func(context.Context) error { return nil })
+	}
+	c.Flush(time.Second)
+	sent := in.sent()
+	for _, want := range []string{`"value":"self_test"`, `"name":"self_test","payload"`, `"name":"self_test","spanId"`} {
+		if !strings.Contains(sent, want) {
+			t.Errorf("the self test's %s was not sent:\n%s", want, sent)
+		}
+	}
+	if strings.Contains(sent, `"sampled_out"`) {
+		t.Errorf("a sample rate of 0 let something through:\n%s", sent)
 	}
 }

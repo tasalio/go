@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/tasalio/go/internal/selftest"
 )
 
 // CaptureException sends err with the stack of this call, and each error it wraps
@@ -362,7 +364,7 @@ func (c *Client) report(ctx context.Context, set *settings, exs []map[string]any
 		c.q.count("before_send", "error", 1)
 		return ""
 	}
-	if set.errorRate < 1 && rand.Float64() >= set.errorRate {
+	if set.errorRate < 1 && !selftest.Is(ctx) && rand.Float64() >= set.errorRate {
 		c.q.count("sample_rate", "error", 1)
 		return ""
 	}

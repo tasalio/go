@@ -17,6 +17,7 @@ import (
 	"time"
 
 	tasalio "github.com/tasalio/go"
+	"github.com/tasalio/go/internal/selftest"
 )
 
 // accepted records the paths the server answered with a 2xx: a client with no key, or one switched
@@ -39,8 +40,8 @@ func (a *accepted) RoundTrip(r *http.Request) (*http.Response, error) {
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	sent := &accepted{paths: map[string]bool{}}
-	c := tasalio.New(tasalio.Options{Debug: true, Logger: log, Service: "tasalio-verify", TracesSampleRate: tasalio.Ptr(1.0), Transport: sent})
-	ctx := c.EnterScope(context.Background())
+	c := tasalio.New(tasalio.Options{Debug: true, Logger: log, Service: "tasalio-verify", Transport: sent})
+	ctx := selftest.Context(context.Background())
 	c.CaptureException(ctx, errors.New("tasalio verify: a test error"))
 	c.Track(ctx, "tasalio_verify", nil)
 	c.Logger().InfoContext(ctx, "tasalio verify: a test log")

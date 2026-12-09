@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tasalio/go/internal/selftest"
 )
 
 // Span kinds, as OTLP numbers them.
@@ -66,7 +68,7 @@ func (c *Client) newSpan(ctx context.Context, name string, kind int) *span {
 	} else {
 		set := c.now()
 		sp.traceID, sp.root = newID(16), true
-		sp.recording = set != nil && set.traces && c.external.Load() == nil && fnv(sp.traceID) < set.traceRate
+		sp.recording = set != nil && set.traces && c.external.Load() == nil && (selftest.Is(ctx) || fnv(sp.traceID) < set.traceRate)
 	}
 	c.admit(sp)
 	return sp
