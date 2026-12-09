@@ -56,6 +56,8 @@ go get github.com/tasalio/go
 Set `TASALIO_KEY` to the project's secret key (`tsl_sk_…`, it sends logs and traces too), then:
 
 ```go
+import "github.com/tasalio/go" // package tasalio
+
 func main() {
 	tasalio.Init(tasalio.Options{})       // reads TASALIO_KEY and the other TASALIO_* variables
 	defer tasalio.Close(0)                // sends what is queued before the process exits
