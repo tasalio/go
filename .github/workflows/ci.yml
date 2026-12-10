@@ -93,6 +93,8 @@ jobs:
         with:
           node-version: 22
       - run: .spec/bin/sync --check .
+      - name: No other vendors' names, no attribution trailers
+        run: .spec/bin/no-competitors . && git log -1 --format=%B | .spec/bin/no-competitors --message /dev/stdin
 
   sdk-apps-plan:
     runs-on: ubuntu-latest
