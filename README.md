@@ -56,18 +56,27 @@ go get github.com/tasalio/go
 Set `TASALIO_KEY` to the project's secret key (`tsl_sk_…`, it sends logs and traces too), then:
 
 ```go
-import "github.com/tasalio/go" // package tasalio
+package main
+
+import (
+	"log/slog"
+	"net/http"
+	"os"
+
+	"github.com/tasalio/go" // package tasalio
+)
 
 func main() {
 	tasalio.Init(tasalio.Options{})       // reads TASALIO_KEY and the other TASALIO_* variables
 	defer tasalio.Close(0)                // sends what is queued before the process exits
 
+	mux := http.NewServeMux()             // your routes
 	slog.SetDefault(slog.New(tasalio.SlogHandler(slog.NewTextHandler(os.Stderr, nil))))
 	http.ListenAndServe(":8080", tasalio.Middleware(mux))
 }
 ```
 
-Go has no process exit hook, so `defer tasalio.Close(0)` in `main` is how queued data leaves on a normal exit. The SDK never installs signal handlers.
+Go has no process exit hook, so `defer tasalio.Close(0)` in `main` is how queued data leaves on a normal exit. On `SIGTERM` and `SIGINT` the SDK flushes by itself (see Shutdown below).
 
 ### net/http, Chi, gorilla/mux
 
