@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 (unreleased)
+
+### Behaviour
+
+- Every span sent, OpenTelemetry's through `tasaliootel` included, has `url.full` and `http.url` reduced as URLs and `url.path` and `http.target` as paths after `BeforeSendSpan` (spec 1.5.1, section 19.5): `https://x.test/reset/abcdef0123456789abcdef?token=…` is sent as `https://x.test/reset/*`. Before, spans from OpenTelemetry instrumentations kept token-like path segments, filtered only by the value patterns.
+
 ## 0.3.0
 
 Implements SDK spec 1.5.0.

@@ -196,6 +196,8 @@ func (s *scrubber) attributes(v any) map[string]any {
 	return out
 }
 
+var spanURLs = map[string]func(string) string{"url.full": reduceURL, "http.url": reduceURL, "url.path": reducePath, "http.target": reducePath}
+
 // span is a /v1/traces span before its attributes take their OTLP form.
 func (s *scrubber) span(in map[string]any) map[string]any {
 	out := make(map[string]any, len(in))
@@ -206,7 +208,14 @@ func (s *scrubber) span(in map[string]any) map[string]any {
 		case "name":
 			out[k] = s.text(v, 512)
 		case "attributes":
-			out[k] = s.attributes(v)
+			attrs, _ := v.(map[string]any)
+			attrs = maps.Clone(attrs)
+			for key, reduce := range spanURLs {
+				if u, ok := attrs[key].(string); ok {
+					attrs[key] = reduce(u)
+				}
+			}
+			out[k] = s.attributes(attrs)
 		case "kind", "status":
 			out[k] = s.value(v, 255, 1)
 		default:
