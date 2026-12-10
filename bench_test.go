@@ -134,6 +134,11 @@ func sending(tb testing.TB) (conns, requests int) {
 	used := map[any]bool{}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/v1/config" {
+			// The config fetch has a connection of its own (spec section 15): closing it after the answer
+			// keeps it out of the count, however its timing falls against the first flush.
+			w.Header().Set("Connection", "close")
+		}
 		if r.URL.Path == "/v1/batch" {
 			mu.Lock()
 			used[r.Context().Value(connKey{})] = true
