@@ -19,7 +19,7 @@ import (
 )
 
 // Version is the SDK version sent as $lib_version.
-const Version = "0.2.1"
+const Version = "0.3.0"
 
 const (
 	lib         = "tasalio-go"
@@ -52,8 +52,8 @@ type Options struct {
 	RequestTimeoutMs  int // One deadline for a whole request. Default 10000
 	ShutdownTimeoutMs int // Default 2000
 
-	HandleSignals *bool // TASALIO_HANDLE_SIGNALS. Flush on SIGTERM and SIGINT, then end as the signal would have. Default true
-	Heartbeats    *bool // TASALIO_HEARTBEATS. Default true, and false when Environment is development, dev, local, test or testing
+	HandleSignals *bool         // TASALIO_HANDLE_SIGNALS. Flush on SIGTERM and SIGINT, then end as the signal would have. Default true
+	Heartbeats    HeartbeatMode // TASALIO_HEARTBEATS (true, false or all). Default on, and off when Environment is development, dev, local, test or testing
 
 	SendDefaultPii     bool
 	RedactedKeys       []string          // Added to the built-in list: words, or /patterns/ matched against the whole key
@@ -125,6 +125,28 @@ func envBool(name string) *bool {
 	return nil
 }
 
+// HeartbeatMode is Options.Heartbeats.
+type HeartbeatMode int
+
+const (
+	HeartbeatsDefault HeartbeatMode = iota // TASALIO_HEARTBEATS, else on except in development and test
+	HeartbeatsOn                           // On, in development and test too
+	HeartbeatsOff                          // No check-in at all
+	// HeartbeatsAll checks in every job a scheduler integration runs, by its name, besides the ones given a
+	// handle. Like the default it is off in development and test.
+	HeartbeatsAll
+)
+
+func envHeartbeats() HeartbeatMode {
+	if strings.EqualFold(env("TASALIO_HEARTBEATS"), "all") {
+		return HeartbeatsAll
+	}
+	if b := envBool("TASALIO_HEARTBEATS"); b != nil {
+		return map[bool]HeartbeatMode{true: HeartbeatsOn, false: HeartbeatsOff}[*b]
+	}
+	return HeartbeatsDefault
+}
+
 func pick[T comparable](code, fallback T) T {
 	var zero T
 	if code != zero {
@@ -155,7 +177,7 @@ func (c *Client) ms(v int, def int) time.Duration {
 
 // releaseNames are read in this order (spec section 23): the app's own, the hosting platforms, CI, the generic names.
 var releaseNames = []string{"TASALIO_RELEASE",
-	"VERCEL_GIT_COMMIT_SHA", "CF_PAGES_COMMIT_SHA", "RENDER_GIT_COMMIT", "RAILWAY_GIT_COMMIT_SHA", "HEROKU_SLUG_COMMIT", "HEROKU_BUILD_COMMIT", "SOURCE_VERSION",
+	"VERCEL_GIT_COMMIT_SHA", "CF_PAGES_COMMIT_SHA", "RENDER_GIT_COMMIT", "RAILWAY_GIT_COMMIT_SHA", "HEROKU_SLUG_COMMIT", "HEROKU_BUILD_COMMIT", "SOURCE_VERSION", "KAMAL_VERSION",
 	"GITHUB_SHA", "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA", "CI_COMMIT_SHA", "BITBUCKET_COMMIT", "CIRCLE_SHA1", "BUILD_SOURCEVERSION", "CODEBUILD_RESOLVED_SOURCE_VERSION",
 	"AWS_COMMIT_ID", "BUILDKITE_COMMIT", "DRONE_COMMIT_SHA", "SEMAPHORE_GIT_SHA", "CIRRUS_CHANGE_IN_REPO", "CM_COMMIT", "GIT_CLONE_COMMIT_HASH", "TRAVIS_PULL_REQUEST_SHA", "COMMIT_REF",
 	"GIT_COMMIT", "BUILD_VCS_NUMBER"}

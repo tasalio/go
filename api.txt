@@ -13,7 +13,10 @@ const (
 )
     Span kinds, as OTLP numbers them.
 
-const Version = "0.2.1"
+const LevelOff = slog.Level(math.MaxInt32)
+    LevelOff as Options.LogLevel sends no log records.
+
+const Version = "0.3.0"
     Version is the SDK version sent as $lib_version.
 
 
@@ -22,7 +25,7 @@ FUNCTIONS
 func AddBreadcrumb(ctx context.Context, b Breadcrumb)
 func CaptureException(ctx context.Context, err error, call ...Call) string
 func CaptureMessage(ctx context.Context, msg string, call ...Call) string
-func CheckIn(ctx context.Context, token, status, runID string)
+func CheckIn(ctx context.Context, handle, status string, opts ...CheckInOptions)
 func Close(timeout time.Duration) bool
 func EnterScope(ctx context.Context) context.Context
 func Flush(timeout time.Duration) bool
@@ -47,11 +50,11 @@ func SetTags(ctx context.Context, tags map[string]string)
 func SetTraits(ctx context.Context, set, setOnce map[string]any)
 func SetUser(ctx context.Context, userID string)
 func SlogHandler(next slog.Handler) slog.Handler
-func StartSpan(ctx context.Context, name string, fn func(context.Context) error) error
+func StartSpan(ctx context.Context, name string, fn func(context.Context) error, call ...Call) error
 func Track(ctx context.Context, name string, props map[string]any, call ...Call)
 func Unregister(ctx context.Context, key string)
 func UnsetTraits(ctx context.Context, keys ...string)
-func WithHeartbeat(ctx context.Context, token string, fn func(context.Context) error) error
+func WithHeartbeat(ctx context.Context, handle string, fn func(context.Context) error, opts ...CheckInOptions) error
 func WithScope(ctx context.Context, fn func(context.Context) error) error
 
 TYPES
@@ -64,13 +67,25 @@ type Breadcrumb struct {
 
 type Call struct {
 	UserID, DeviceID string
+	EventID          string            // Track and captures: the caller's own UUID, so a retried job sends the same record again
+	Timestamp        time.Time         // Track and captures: when it happened; default now
 	Unhandled        bool              // captures: the app did not handle it
 	Level            string            // captures: fatal, error, warning or info
 	Tags             map[string]string // captures
 	Context          map[string]any    // captures
 	Mechanism        string            // captures: how it was caught, such as framework; default manual
+	Attributes       map[string]any    // StartSpan: the span's attributes
 }
     Call carries per-call options. UserID and DeviceID apply to that call only.
+
+type CheckInOptions struct {
+	RunID    string        // Pairs a start with its finish. WithHeartbeat makes its own
+	Duration time.Duration // How long the run took
+	Output   string        // The run's log; its last 10,000 bytes are sent
+	Monitor  *Monitor      // Creates or updates the heartbeat
+	Interval time.Duration // StartHeartbeat: time between pings. Default a minute, at least 30 seconds
+}
+    CheckInOptions are the optional parts of a check-in.
 
 type Client struct {
 	// Has unexported fields.
@@ -101,10 +116,11 @@ func (c *Client) CaptureException(ctx context.Context, err error, call ...Call) 
 func (c *Client) CaptureMessage(ctx context.Context, msg string, call ...Call) string
     CaptureMessage sends a message as an error. Level defaults to info.
 
-func (c *Client) CheckIn(ctx context.Context, token, status, runID string)
-    CheckIn pings a heartbeat: status is "start", "ok", "fail" or an exit code
-    "0" to "255". runID pairs a start with its finish. The ping is queued,
-    so it never holds up the job; Flush and Close send it.
+func (c *Client) CheckIn(ctx context.Context, handle, status string, opts ...CheckInOptions)
+    CheckIn reports to the heartbeat with this handle: status is "start", "ok",
+    "fail" or an exit code such as "2". The check-in is queued, so it never
+    holds up the job; Flush and Close send it. A handle of 32 lowercase hex
+    characters is a monitor's token and is pinged on its own URL.
 
 func (c *Client) Close(timeout time.Duration) bool
     Close flushes within timeout (0: ShutdownTimeoutMs) and stops for good.
@@ -157,6 +173,14 @@ func (c *Client) RoundTripper(base http.RoundTripper) http.RoundTripper
     traceparent and baggage to TracePropagationTargets. base nil means
     http.DefaultTransport.
 
+func (c *Client) ScheduledJob(ctx context.Context, name, handle string, every time.Duration, monitor *Monitor, fn func(context.Context) error) error
+    ScheduledJob runs one run of a scheduled job, for scheduler integrations.
+    A job the app named with a handle checks in to it, sending monitor on start;
+    with Heartbeats set to HeartbeatsAll any other job checks in too, by its
+    name made a handle. A job that runs more often than once a minute (every)
+    is not checked in, with a warning: a minute is the shortest schedule a
+    heartbeat has.
+
 func (c *Client) ScopeFromRequest(r *http.Request) context.Context
     ScopeFromRequest starts a fresh unit of work for an incoming request,
     continuing its traceparent and adopting the device and session from baggage
@@ -189,9 +213,14 @@ func (c *Client) SlogHandler(next slog.Handler) slog.Handler
     Tasalio as logs, and an Error record carrying an error attribute also as an
     error. next, if not nil, gets every record as before.
 
-func (c *Client) StartSpan(ctx context.Context, name string, fn func(context.Context) error) (err error)
+func (c *Client) StartHeartbeat(handle string, opts ...CheckInOptions) *Heartbeat
+    StartHeartbeat is for a worker that runs for good: it checks in ok now and
+    every Interval, until Stop or Close. A second call with the same handle
+    returns the same heartbeat.
+
+func (c *Client) StartSpan(ctx context.Context, name string, fn func(context.Context) error, call ...Call) (err error)
     StartSpan runs fn in a span named name, under the request or span in ctx,
-    and returns fn's error.
+    and returns fn's error. A Call's Attributes are the span's.
 
 func (c *Client) Track(ctx context.Context, name string, props map[string]any, call ...Call)
     Track sends an event. Names starting with $ are reserved for the SDKs.
@@ -206,13 +235,49 @@ func (c *Client) UseTraceContext(fn func(context.Context) (traceID, spanID strin
     OpenTelemetry span in ctx, and stops the built-in tracer from sending spans.
     The otel module calls it.
 
-func (c *Client) WithHeartbeat(ctx context.Context, token string, fn func(context.Context) error) (err error)
-    WithHeartbeat sends start, runs fn, then ok, or fail with the error's
-    message. It returns fn's error.
+func (c *Client) WithHeartbeat(ctx context.Context, handle string, fn func(context.Context) error, opts ...CheckInOptions) (err error)
+    WithHeartbeat sends start, runs fn as a unit of work, then sends ok,
+    or fail with the error's type and message. It reports fn's error once and
+    returns it.
 
 func (c *Client) WithScope(ctx context.Context, fn func(context.Context) error) error
     WithScope runs fn in a fork of the current scope and returns what fn
     returns.
+
+type Heartbeat struct {
+	// Has unexported fields.
+}
+    Heartbeat is what StartHeartbeat returns.
+
+func StartHeartbeat(handle string, opts ...CheckInOptions) *Heartbeat
+
+func (h *Heartbeat) Stop()
+    Stop ends the pings.
+
+func (h *Heartbeat) Tick()
+    Tick says the worker's loop is alive. Once it has been called, a ping goes
+    only when there was a Tick since the ping before, so a stuck loop goes
+    silent.
+
+type HeartbeatMode int
+    HeartbeatMode is Options.Heartbeats.
+
+const (
+	HeartbeatsDefault HeartbeatMode = iota // TASALIO_HEARTBEATS, else on except in development and test
+	HeartbeatsOn                           // On, in development and test too
+	HeartbeatsOff                          // No check-in at all
+	// HeartbeatsAll checks in every job a scheduler integration runs, by its name, besides the ones given a
+	// handle. Like the default it is off in development and test.
+	HeartbeatsAll
+)
+type Monitor struct {
+	Name            string
+	Schedule        string // A cron expression, or leave empty and set IntervalSeconds
+	IntervalSeconds int
+	Timezone        string // An IANA name
+	Grace           int    // Minutes
+}
+    Monitor creates the heartbeat when its handle is new, or updates it.
 
 type Options struct {
 	Key         string // TASALIO_KEY. The project's secret key, tsl_sk_…
@@ -231,21 +296,34 @@ type Options struct {
 
 	FlushAt           int // Default 100
 	FlushIntervalMs   int // Default 5000
-	MaxQueueSize      int // Default 1000
-	RequestTimeoutMs  int // Default 10000
+	MaxQueueSize      int // Records queued. Default 10000
+	MaxQueueBytes     int // Bytes queued. Default 16 MiB
+	MaxBatchSize      int // Records in one request. Default 1000, and 50 errors
+	RequestTimeoutMs  int // One deadline for a whole request. Default 10000
 	ShutdownTimeoutMs int // Default 2000
 
-	SendDefaultPii bool
-	RedactedKeys   []string          // Added to the built-in list
-	IgnoreErrors   []string          // Substrings, or /patterns/, matched against type and message
-	Tags           map[string]string // Tags every scope starts with, kept by Reset
+	HandleSignals *bool         // TASALIO_HANDLE_SIGNALS. Flush on SIGTERM and SIGINT, then end as the signal would have. Default true
+	Heartbeats    HeartbeatMode // TASALIO_HEARTBEATS (true, false or all). Default on, and off when Environment is development, dev, local, test or testing
+
+	SendDefaultPii     bool
+	RedactedKeys       []string          // Added to the built-in list: words, or /patterns/ matched against the whole key
+	RedactValues       []string          // Literal strings of 8 bytes or more, filtered wherever they appear
+	RedactEnvValues    *bool             // Filter the values of environment variables named like secrets. Default true
+	RequestHeaders     []string          // Request headers sent with an error besides the seven safe ones
+	SourceContextLines *int              // Source lines sent around each in-app frame. Default 5; 0 sends none
+	ServerName         string            // Sent as the host name, which is never read from the machine
+	MaxErrorsPerMinute int               // Occurrences of one error sent a minute. Default 100
+	IgnoreErrors       []string          // Substrings, or /patterns/, matched against type and message
+	Tags               map[string]string // Tags every scope starts with, kept by Reset
 
 	// Hooks get the wire item and return it, changed or not, or nil to drop it.
 	BeforeSend, BeforeTrack, BeforeBreadcrumb, BeforeSendLog, BeforeSendSpan func(map[string]any) map[string]any
 
 	TracePropagationTargets []string // Hosts that get traceparent and baggage on outgoing requests
 
-	LogLevel  slog.Level        // The lowest slog level sent as a log. Default Info
+	LogLevel         slog.Leveler // TASALIO_LOG_LEVEL. The lowest level sent as a log. Default Info; LevelOff sends none
+	MaxLogsPerSecond *int         // TASALIO_MAX_LOGS_PER_SECOND. Default 1000; 0 turns the valve off
+
 	Logger    *slog.Logger      // Where the SDK writes its own messages. Default slog.Default()
 	Transport http.RoundTripper // Default a clone of http.DefaultTransport
 }
@@ -288,8 +366,11 @@ FUNCTIONS
 func New(client ...*tasalio.Client) echo.MiddlewareFunc
     New returns Echo middleware that gives each request a fresh scope from
     its headers and cookies, a SERVER span named by its route, reports a panic
-    before Echo's recovery sees it, and reports an error a handler returns when
-    it becomes a 5xx. Without a client it uses tasalio.Default().
+    before Echo's recovery sees it, and reports an error a handler returns
+    when it becomes a 5xx. The app's HTTPErrorHandler answers a returned error
+    inside this middleware, as it does inside Echo's own request logger,
+    so the span and the report follow the status it chose. Without a client it
+    uses tasalio.Default().
 
 == github.com/tasalio/go/echo4
 package tasalioecho // import "github.com/tasalio/go/echo4"
@@ -302,8 +383,11 @@ FUNCTIONS
 func New(client ...*tasalio.Client) echo.MiddlewareFunc
     New returns Echo middleware that gives each request a fresh scope from
     its headers and cookies, a SERVER span named by its route, reports a panic
-    before Echo's recovery sees it, and reports an error a handler returns when
-    it becomes a 5xx. Without a client it uses tasalio.Default().
+    before Echo's recovery sees it, and reports an error a handler returns
+    when it becomes a 5xx. The app's HTTPErrorHandler answers a returned error
+    inside this middleware, as it does inside Echo's own request logger,
+    so the span and the report follow the status it chose. Without a client it
+    uses tasalio.Default().
 
 == github.com/tasalio/go/fiber
 package tasaliofiber // import "github.com/tasalio/go/fiber"
@@ -317,8 +401,11 @@ func New(client ...*tasalio.Client) fiber.Handler
     New returns Fiber middleware that gives each request a fresh scope from
     its headers and cookies, a SERVER span named by its route, reports a panic
     before Fiber's recover middleware sees it, and reports an error a handler
-    returns when it becomes a 5xx. Handlers reach the scope through c.Context().
-    Without a client it uses tasalio.Default().
+    returns when it becomes a 5xx. The app's ErrorHandler answers a returned
+    error inside this middleware, as it does inside Fiber's own logger, so the
+    span and the report follow the status it chose. The request body is never
+    touched. Handlers reach the scope through c.Context(). Without a client it
+    uses tasalio.Default().
 
 == github.com/tasalio/go/fiber2
 package tasaliofiber // import "github.com/tasalio/go/fiber2"
@@ -330,10 +417,13 @@ FUNCTIONS
 
 func New(client ...*tasalio.Client) fiber.Handler
     New returns Fiber middleware that gives each request a fresh scope from
-    its headers and cookies, a SERVER span named by its route, reports a
-    panic before Fiber's recover middleware sees it, and reports an error a
-    handler returns when it becomes a 5xx. Handlers reach the scope through
-    c.UserContext(). Without a client it uses tasalio.Default().
+    its headers and cookies, a SERVER span named by its route, reports a panic
+    before Fiber's recover middleware sees it, and reports an error a handler
+    returns when it becomes a 5xx. The app's ErrorHandler answers a returned
+    error inside this middleware, as it does inside Fiber's own logger, so the
+    span and the report follow the status it chose. The request body is never
+    touched. Handlers reach the scope through c.UserContext(). Without a client
+    it uses tasalio.Default().
 
 == github.com/tasalio/go/otel
 package tasaliootel // import "github.com/tasalio/go/otel"
@@ -378,4 +468,42 @@ func Writer(client ...*tasalio.Client) zerolog.LevelWriter
     Tasalio as logs; an error-level record with an "error" field is also sent as
     an error. zerolog hands writers no context, so these records carry no trace
     or person. Without a client it uses tasalio.Default().
+
+== github.com/tasalio/go/cron
+package tasaliocron // import "github.com/tasalio/go/cron"
+
+Package tasaliocron checks the jobs of github.com/robfig/cron/v3 in to Tasalio
+heartbeats: tasaliocron.AddFunc(c, "0 3 * * *", "nightly-sync", syncOrders).
+
+FUNCTIONS
+
+func AddFunc(c *cron.Cron, spec, handle string, fn func(context.Context) error, client ...*tasalio.Client) (cron.EntryID, error)
+    AddFunc adds fn to c on spec, as c.AddFunc does, and checks each run in to
+    the heartbeat named handle: start, carrying the schedule so the heartbeat
+    is made or kept up to date, then ok, or fail with the error fn returns,
+    which is also reported. A job that runs more often than once a minute runs
+    unwatched, with a warning: a minute is the shortest schedule a heartbeat
+    has. Without a client it uses tasalio.Default().
+
+
+TYPES
+
+type Cron struct {
+	*cron.Cron
+	// Has unexported fields.
+}
+    Cron is a robfig/cron scheduler whose AddFunc and AddJob add jobs as its
+    own do, for an app that checks in every scheduled job: with Heartbeats set
+    to tasalio.HeartbeatsAll each job added through it checks in by its name,
+    the words of its type's or its function's name (SyncOrders is sync-orders).
+    A closure has no name and runs unwatched. Without it, jobs added through it
+    never check in.
+
+func Wrap(c *cron.Cron, client ...*tasalio.Client) *Cron
+    Wrap is c with AddFunc and AddJob that check every job in under
+    tasalio.HeartbeatsAll.
+
+func (w *Cron) AddFunc(spec string, cmd func()) (cron.EntryID, error)
+
+func (w *Cron) AddJob(spec string, job cron.Job) (cron.EntryID, error)
 

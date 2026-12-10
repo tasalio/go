@@ -5,9 +5,12 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"runtime"
 	"strconv"
@@ -52,6 +55,11 @@ type sender struct {
 	billed                   bool
 	plain                    bool
 	lastRep                  time.Time
+
+	// What the SDK cost its host since the last report (client_report.overhead).
+	high, requests, bytesRaw, bytesSent int
+	initMs                              float64
+	costAt                              time.Time
 
 	// Used by one flush at a time, under gate.
 	raw, packed bytes.Buffer
@@ -146,6 +154,7 @@ func (s *sender) add(cat string, item map[string]any) bool {
 	l.items = append(l.items, &entry{cat: cat, body: b, seq: s.seq})
 	s.size += len(b)
 	n := len(l.items)
+	s.high = max(s.high, len(s.errs.items)+len(s.batch.items)+len(s.logs.items)+len(s.spans.items))
 	s.mu.Unlock()
 	if n >= s.c.flushAt {
 		s.c.poke()
@@ -398,17 +407,39 @@ func (s *sender) body(l *lane, chunk []*entry) ([]byte, map[[2]string]int) {
 	b.WriteString(stamp(time.Time{}))
 	b.WriteByte('"')
 	taken := s.snapshot()
+	report := map[string]any{}
 	if taken != nil {
 		var discarded []map[string]any
 		for k, n := range taken {
 			discarded = append(discarded, map[string]any{"reason": k[0], "category": k[1], "quantity": n})
 		}
-		rep, _ := json.Marshal(map[string]any{"discarded": discarded})
+		report["discarded"] = discarded
+	}
+	if cost := s.cost(); cost != nil {
+		report["overhead"] = cost
+	}
+	if len(report) > 0 {
+		rep, _ := json.Marshal(report)
 		b.WriteString(`,"client_report":`)
 		b.Write(rep)
 	}
 	b.WriteByte('}')
 	return b.Bytes(), taken
+}
+
+// cost is the overhead to report, at most once a minute: it rides on a request that carries records anyway.
+func (s *sender) cost() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if time.Since(s.costAt) < time.Minute {
+		return nil
+	}
+	cost := map[string]any{"queue_high_water": s.high, "requests": s.requests, "bytes_raw": s.bytesRaw, "bytes_sent": s.bytesSent}
+	if s.initMs > 0 {
+		cost["init_ms"] = math.Round(s.initMs*1000) / 1000
+	}
+	s.costAt, s.high, s.requests, s.bytesRaw, s.bytesSent, s.initMs = time.Now(), 0, 0, 0, 0, 0
+	return cost
 }
 
 func (s *sender) sendReport(ctx context.Context) {
@@ -419,15 +450,16 @@ func (s *sender) sendReport(ctx context.Context) {
 		return
 	}
 	body, taken := s.body(s.batch, nil)
-	if status, resp, h := s.post(ctx, "/v1/batch", body); decide(s.batch.cats, status, resp, h).action == "drop" && status < 300 {
+	if status, resp, h, _ := s.post(ctx, "/v1/batch", body); decide(s.batch.cats, status, resp, h).action == "drop" && status < 300 {
 		s.commit(taken)
 	}
 }
 
 // post makes one attempt. RequestTimeoutMs is its one deadline: compressing, resolving the name, connecting,
-// the upload and the whole answer. Status 0 means no answer. A reused connection that dies before any
+// the upload and the whole answer. Status 0 means no answer; cut says the request was under way when it
+// timed out or the connection reset, not refused before it. A reused connection that dies before any
 // answer is replaced and the request sent once more, by the transport, inside the same deadline.
-func (s *sender) post(ctx context.Context, path string, body []byte) (status int, resp map[string]any, h http.Header) {
+func (s *sender) post(ctx context.Context, path string, body []byte) (status int, resp map[string]any, h http.Header, cut bool) {
 	defer func() {
 		if p := recover(); p != nil {
 			s.c.warn("transport", fmt.Sprintf("the transport panicked: %v", p))
@@ -438,6 +470,12 @@ func (s *sender) post(ctx context.Context, path string, body []byte) (status int
 	defer cancel()
 	// An Idempotency-Key with no value is not sent; it tells net/http the POST is safe to send again.
 	header := http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + s.c.key}, "User-Agent": {userAgent}, "Idempotency-Key": {}}
+	plain := len(body)
+	defer func() {
+		s.mu.Lock()
+		s.requests, s.bytesRaw, s.bytesSent = s.requests+1, s.bytesRaw+plain, s.bytesSent+len(body)
+		s.mu.Unlock()
+	}()
 	if len(body) > 1024 && !s.plain {
 		if s.packed.Reset(); s.packed.Cap() > 1<<20 {
 			s.packed = bytes.Buffer{}
@@ -455,25 +493,27 @@ func (s *sender) post(ctx context.Context, path string, body []byte) (status int
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.c.host+path, bytes.NewReader(body))
 	if err != nil {
 		s.c.warn("host", "the host is not a URL: "+s.c.host)
-		return 0, nil, nil
+		return 0, nil, nil, false
 	}
 	req.Header = header
 	res, err := s.c.rt.RoundTrip(req)
 	if err != nil {
 		s.c.debug("send failed: " + err.Error())
-		return 0, nil, nil
+		var dns *net.DNSError
+		var op *net.OpError
+		return 0, nil, nil, !errors.As(err, &dns) && !(errors.As(err, &op) && op.Op == "dial")
 	}
 	defer discard(res)
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<16))
 	if err != nil {
 		s.c.debug("the answer never finished: " + err.Error())
-		return 0, nil, nil
+		return 0, nil, nil, true
 	}
 	_ = json.Unmarshal(raw, &resp)
 	if s.c.o.Debug {
 		s.c.debug(fmt.Sprintf("%s answered %d", path, res.StatusCode))
 	}
-	return res.StatusCode, resp, res.Header
+	return res.StatusCode, resp, res.Header, false
 }
 
 // discard reads what is left of a body, up to a bound, so the connection can be reused.
@@ -501,6 +541,7 @@ type decision struct {
 	code    string
 	wait    float64 // seconds; 0 means the local schedule
 	network bool    // a retry that is not the server's doing: wait five minutes and spend none of the retry budget
+	local   bool    // the wait is the SDK's own floor, not a header's
 	cats    []string
 	billing bool
 }
@@ -517,12 +558,14 @@ func decide(cats []string, status int, resp map[string]any, h http.Header) decis
 	d := decision{code: code, cats: cats}
 	_, enveloped := resp["error"]
 	switch {
+	case status >= 300 && status < 400:
+		d.action = "shutdown"
 	case strings.HasPrefix(strings.ToLower(strings.TrimSpace(h.Get("Content-Type"))), "text/html"), (status == 401 || status == 403) && !enveloped:
 		// Ingest never answers HTML, and refuses a key only in its own JSON: this is a portal or a proxy.
 		d.action, d.network = "retry", true
 	case status >= 200 && status < 300:
 		d.action = "drop"
-	case status >= 300 && status < 400 || status == 401 || status == 403:
+	case status == 401 || status == 403:
 		d.action = "shutdown"
 	case status == 400 && strings.Contains(strings.ToLower(code), "gzip"):
 		d.action = "degrade"
@@ -555,8 +598,9 @@ func decide(cats []string, status int, resp map[string]any, h http.Header) decis
 		d.action = "drop"
 	default:
 		d.action, d.wait = "retry", min(retryAfter(h), longest)
-		if status == 503 && d.wait == 0 {
-			d.wait = 10
+		if (status == 503 || status == 408) && d.wait == 0 {
+			// Ingest's own 503 asks for ten seconds; the floor is the SDK's, so an explicit flush lifts it.
+			d.wait, d.local = 10, true
 		}
 	}
 	return d
@@ -566,7 +610,7 @@ func decide(cats []string, status int, resp map[string]any, h http.Header) decis
 func (s *sender) send(ctx context.Context, l *lane, chunk []*entry) (out outcome, bad bool) {
 	body, taken := s.body(l, chunk)
 	for attempt := 0; ; attempt++ {
-		status, resp, h := s.post(ctx, l.path, body)
+		status, resp, h, cut := s.post(ctx, l.path, body)
 		if status == 0 && ctx.Err() != nil {
 			return wait, false
 		}
@@ -633,13 +677,15 @@ func (s *sender) send(ctx context.Context, l *lane, chunk []*entry) (out outcome
 				delete(s.backoff, cat)
 			}
 			s.mu.Unlock()
+			time.AfterFunc(5*time.Minute, s.c.poke)
 			s.c.warn("not-ingest:"+l.path, fmt.Sprintf("%s was answered by something that is not Tasalio (%d): a proxy or a sign-in page. The records are kept and sent again in five minutes", l.path, status))
 			return wait, false
 		}
-		if status == 0 {
+		if cut {
 			l.limit = max(1, l.limit/2)
 		}
-		if d.wait == 0 && status != 408 && attempt < 2 && room(ctx, time.Second) {
+		// A server error with no wait of its own is tried again at once, twice; no answer at all waits for the schedule.
+		if status != 0 && d.wait == 0 && attempt < 2 && room(ctx, time.Second) {
 			pause := time.NewTimer(time.Duration(100<<attempt+rand.IntN(100)) * time.Millisecond)
 			select {
 			case <-pause.C:
@@ -661,14 +707,9 @@ func (s *sender) send(ctx context.Context, l *lane, chunk []*entry) (out outcome
 			return answered, true
 		}
 		s.mu.Lock()
-		if status == 408 {
-			// A proxy's 408 waits like ingest's 503, which asks for ten seconds.
-			s.hold(l.cats, 10, true)
-		} else {
-			s.hold(l.cats, d.wait, true)
-		}
+		s.hold(l.cats, d.wait, true)
 		for _, cat := range l.cats {
-			s.backoff[cat] = d.wait == 0
+			s.backoff[cat] = d.wait == 0 || d.local
 		}
 		s.mu.Unlock()
 		s.c.debug(fmt.Sprintf("%s failed (%d); %d record(s) kept for a later retry", l.path, status, len(chunk)))
@@ -727,6 +768,7 @@ func (s *sender) hold(cats []string, secs float64, floor bool) {
 		}
 		if until := time.Now().Add(d); until.After(s.until[cat]) {
 			s.until[cat] = until
+			time.AfterFunc(d, s.c.poke)
 		}
 	}
 }

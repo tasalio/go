@@ -3,7 +3,7 @@ module github.com/tasalio/go/zap
 go 1.26
 
 require (
-	github.com/tasalio/go v0.2.1
+	github.com/tasalio/go v0.3.0
 	go.uber.org/zap v1.26.0
 )
 

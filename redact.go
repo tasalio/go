@@ -223,7 +223,8 @@ func (c *Client) setLiterals(env bool) {
 	if env {
 		for _, pair := range os.Environ() {
 			name, value, _ := strings.Cut(pair, "=")
-			if len(value) >= 12 && strings.Trim(value, "0123456789") != "" && c.redacted(name) {
+			// The working directory matches pwd, and would filter every path in every stack.
+			if name != "PWD" && name != "OLDPWD" && len(value) >= 12 && strings.Trim(value, "0123456789") != "" && c.redacted(name) {
 				values = append(values, value)
 			}
 		}

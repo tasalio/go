@@ -50,6 +50,7 @@ type Client struct {
 	stopBg    context.CancelFunc
 	stopLive  context.CancelFunc
 	beats     bool
+	everyJob  bool
 	checkIns  chan ping
 	pinging   int
 	pinged    chan struct{}
@@ -88,6 +89,12 @@ func New(o Options) (c *Client) {
 	c = &Client{o: o, closed: make(chan struct{}), closeDone: make(chan struct{}), base: &scope{}, configLoaded: make(chan struct{}),
 		logged: map[string]time.Time{}, seen: map[string]time.Time{}, shapes: map[string]*errorShape{}, gone: map[string]bool{}, workers: map[string]*Heartbeat{}, said: map[string]bool{}, traces: map[string]int{}, wake: make(chan struct{}, 1)}
 	c.logger = o.Logger
+	began := time.Now()
+	defer func() {
+		if c.q != nil {
+			c.q.initMs = float64(time.Since(began).Microseconds()) / 1000
+		}
+	}()
 	defer func() {
 		if p := recover(); p != nil {
 			c.inert = true
@@ -186,11 +193,9 @@ func New(o Options) (c *Client) {
 	c.bg, c.stopBg = context.WithCancel(context.Background())
 	c.live, c.stopLive = context.WithCancel(context.Background())
 	c.checkIns = make(chan ping, 100)
-	if beats := pick(o.Heartbeats, envBool("TASALIO_HEARTBEATS")); beats != nil {
-		c.beats = *beats
-	} else {
-		c.beats = !slices.Contains([]string{"development", "dev", "local", "test", "testing"}, strings.ToLower(c.environment))
-	}
+	mode := pick(o.Heartbeats, envHeartbeats())
+	c.everyJob = mode == HeartbeatsAll
+	c.beats = mode == HeartbeatsOn || mode != HeartbeatsOff && !slices.Contains([]string{"development", "dev", "local", "test", "testing"}, strings.ToLower(c.environment))
 	go c.loop()
 	go c.pings()
 	go c.loadConfig()

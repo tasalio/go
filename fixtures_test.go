@@ -218,15 +218,25 @@ func (SideEffect) MarshalJSON() ([]byte, error) {
 	return []byte(`"side effect"`), nil
 }
 
-type hugeStack struct{}
+// Built once, outside the step a fixture times: its 100 ms are for the SDK, not for making 18 MB.
+type hugeStack struct {
+	message string
+	pcs     []uintptr
+}
 
-func (hugeStack) Error() string         { return strings.Repeat("x", 10<<20) }
-func (hugeStack) StackTrace() []uintptr { return make([]uintptr, 1<<20) }
+var huge = &hugeStack{strings.Repeat("x", 10<<20), make([]uintptr, 1<<20)}
+
+func (h *hugeStack) Error() string         { return h.message }
+func (h *hugeStack) StackTrace() []uintptr { return h.pcs }
 
 // dies is true for a scenario that ends the process, which only a process of its own can play.
 func dies(steps []step) bool {
+	return uses(steps, "signal") || uses(steps, "crash")
+}
+
+func uses(steps []step, do string) bool {
 	for _, s := range steps {
-		if s.Do == "signal" || s.Do == "crash" || dies(s.Steps) {
+		if s.Do == do || uses(s.Steps, do) {
 			return true
 		}
 	}
@@ -269,6 +279,9 @@ func TestFixtures(t *testing.T) {
 				if reason, ok := skip[sc.Name]; ok {
 					t.Skip(reason)
 				}
+				if sc.Capability == "scheduler" {
+					t.Skip("the cron module plays the scheduler cases (cron/fixtures_test.go)")
+				}
 				if !capabilities[sc.Capability] {
 					t.Skip("capability " + sc.Capability)
 				}
@@ -287,8 +300,8 @@ func TestFixtures(t *testing.T) {
 					}
 					r.check(sc.Expect)
 				}
-				if file == "heartbeats.json" {
-					// Retry waits and startHeartbeat's timer run on a clock the runner moves.
+				if file == "heartbeats.json" || uses(sc.Steps, "advance") {
+					// Retry waits, backoff and startHeartbeat's timer run on a clock the runner moves.
 					synctest.Test(t, play)
 				} else {
 					play(t)
@@ -314,9 +327,11 @@ func (r *run) play(sc scenario) {
 			<-c.pingsSent()
 		}
 	}
+	sent := slices.Clone(r.sent)
 	for _, c := range r.clients {
 		c.Close(0)
 	}
+	r.sent = sent
 }
 
 // TestFixtureChild is the process a scenario ends: the parent test starts it, listens for what it sends and reads how it died.
@@ -405,8 +420,7 @@ func (r *run) start(sc scenario) {
 				b, _ := v.(bool)
 				o.Traces = &b
 			case "heartbeats":
-				b, _ := v.(bool)
-				o.Heartbeats = &b
+				o.Heartbeats = map[any]HeartbeatMode{true: HeartbeatsOn, false: HeartbeatsOff, "all": HeartbeatsAll}[v]
 			case "redactEnvValues":
 				b, _ := v.(bool)
 				o.RedactEnvValues = &b
@@ -421,6 +435,8 @@ func (r *run) start(sc scenario) {
 				o.ShutdownTimeoutMs = int(anyFloat(v))
 			case "maxQueueSize":
 				o.MaxQueueSize = int(anyFloat(v))
+			case "maxBatchSize":
+				o.MaxBatchSize = int(anyFloat(v))
 			case "maxLogsPerSecond":
 				o.MaxLogsPerSecond = Ptr(int(anyFloat(v)))
 			case "logLevel":
@@ -605,7 +621,7 @@ func hostile(kind string) any {
 	case "side_effect":
 		return SideEffect{Secret: "side effect"}
 	case "huge_stack":
-		return hugeStack{}
+		return huge
 	case "huge_sql":
 		return "SELECT " + strings.Repeat("a, ", 1<<18) + "a FROM t"
 	case "bad_text":

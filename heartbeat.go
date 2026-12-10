@@ -177,6 +177,42 @@ func (c *Client) checkIn(ctx context.Context, handle, status string, o CheckInOp
 	}
 }
 
+// ScheduledJob runs one run of a scheduled job, for scheduler integrations. A job the app named with a
+// handle checks in to it, sending monitor on start; with Heartbeats set to HeartbeatsAll any other job
+// checks in too, by its name made a handle. A job that runs more often than once a minute (every) is not
+// checked in, with a warning: a minute is the shortest schedule a heartbeat has.
+func (c *Client) ScheduledJob(ctx context.Context, name, handle string, every time.Duration, monitor *Monitor, fn func(context.Context) error) error {
+	if handle == "" && c.everyJob {
+		handle = handleOf(name)
+	}
+	if handle != "" && every > 0 && every < time.Minute {
+		c.warn("schedule:"+handle, "the scheduled job "+handle+" runs more often than once a minute and is not checked in; a minute is the shortest schedule a heartbeat has")
+		handle = ""
+	}
+	if handle == "" && fn != nil {
+		return fn(ctxOr(ctx))
+	}
+	return c.WithHeartbeat(ctx, handle, fn, CheckInOptions{Monitor: monitor})
+}
+
+// handleOf is a job's name as a handle: lowercased, each run of characters other than a-z, 0-9, _ and -
+// one -, at most 64 characters.
+func handleOf(name string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(name) {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
+			b.WriteRune(r)
+			dash = false
+		} else if !dash {
+			b.WriteByte('-')
+			dash = true
+		}
+	}
+	h := b.String()
+	return h[:min(len(h), 64)]
+}
+
 // WithHeartbeat sends start, runs fn as a unit of work, then sends ok, or fail with the error's type
 // and message. It reports fn's error once and returns it.
 func (c *Client) WithHeartbeat(ctx context.Context, handle string, fn func(context.Context) error, opts ...CheckInOptions) (err error) {

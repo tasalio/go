@@ -181,6 +181,7 @@ func TestPrivacy(t *testing.T) {
 			RedactedKeys, RedactValues []string
 			In, Out                    json.RawMessage
 			Filtered                   bool
+			Framework                  any
 		}
 	}
 	fixture(t, "privacy.json", &f)
@@ -188,6 +189,9 @@ func TestPrivacy(t *testing.T) {
 		t.Run(tc.Name, func(t *testing.T) {
 			if !capabilities[tc.Capability] {
 				t.Skip("capability " + tc.Capability)
+			}
+			if tc.Framework != nil {
+				t.Skip("a framework filter list: no Go framework has one, so Go ships no such adapter")
 			}
 			var in, out any
 			json.Unmarshal(tc.In, &in)
@@ -458,8 +462,10 @@ func TestABatchHalvesAfterATimeoutAndReturnsOnceAccepted(t *testing.T) {
 	for range 8 {
 		c.Track(context.Background(), "e", nil)
 	}
-	if c.Flush(0) || c.q.batch.limit != 1 {
-		t.Fatalf("after three failed attempts the next batch is %d records, want 1", c.q.batch.limit)
+	for _, want := range []int{4, 2, 1} {
+		if c.Flush(0) || c.q.batch.limit != want {
+			t.Fatalf("after a failed attempt the next batch is %d records, want %d", c.q.batch.limit, want)
+		}
 	}
 	if !c.Flush(0) || c.q.batch.limit != 8 {
 		t.Errorf("after an accepted request the batch is %d records, want 8 again", c.q.batch.limit)
@@ -471,8 +477,11 @@ func TestABatchHalvesAfterATimeoutAndReturnsOnceAccepted(t *testing.T) {
 			t.Error("a batch went without sent_at")
 		}
 	}
-	if fmt.Sprint(sizes) != "[8 8 8 1 7]" {
-		t.Errorf("batches of %v records, want [8 8 8 1 7]", sizes)
+	if cost := anyMap(anyMap(anyMap((*sent)[0].body)["client_report"])["overhead"]); cost["queue_high_water"] != 8.0 || cost["init_ms"] == nil {
+		t.Errorf("the first request reports an overhead of %v, want the 8 records that waited and the time Init took", cost)
+	}
+	if fmt.Sprint(sizes) != "[8 4 2 1 7]" {
+		t.Errorf("batches of %v records, want [8 4 2 1 7]", sizes)
 	}
 }
 
@@ -535,5 +544,39 @@ func TestOneFailureCapturedAtTwoSitesIsOneShape(t *testing.T) {
 	}
 	if shapeOf(at("charge"), false) == shapeOf(at("refund"), false) {
 		t.Error("errors raised in two functions share a shape")
+	}
+}
+
+func TestAnExplicitFlushLiftsOnlyTheSDKsOwnWait(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		lifted  bool
+	}{{"a bare 503", nil, true}, {"a 503 with Retry-After", map[string]string{"Retry-After": "10"}, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, sent := scripted1(t, Options{}, scripted{Status: 503, Headers: tc.headers})
+			c.Track(context.Background(), "a", nil)
+			if c.Flush(0) {
+				t.Fatal("a 503 was taken as accepted")
+			}
+			if c.Flush(0) != tc.lifted || len(*sent) != map[bool]int{true: 2, false: 1}[tc.lifted] {
+				t.Errorf("the second flush sent %d requests in all; want the wait lifted: %v", len(*sent), tc.lifted)
+			}
+		})
+	}
+}
+
+func TestARefusedConnectionKeepsTheBatchSize(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := "http://" + ln.Addr().String()
+	ln.Close()
+	c := New(Options{Key: "tsl_sk_x", Host: host, HandleSignals: Ptr(false), FlushIntervalMs: 600000, MaxBatchSize: 8, Logger: slog.New(slog.DiscardHandler)})
+	defer c.Close(time.Millisecond)
+	c.Track(context.Background(), "a", nil)
+	if c.Flush(0) || c.q.batch.limit != 8 {
+		t.Errorf("after a refused connection the batch is %d records, want 8: nothing was under way to time out", c.q.batch.limit)
 	}
 }

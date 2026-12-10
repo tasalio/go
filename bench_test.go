@@ -29,7 +29,7 @@ func (discard) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func benchClient(b testing.TB) *tasalio.Client {
 	c := tasalio.New(tasalio.Options{Key: "tsl_sk_test", Host: "https://ingest.test", Transport: discard{}, FlushIntervalMs: 3600000,
-		HandleSignals: tasalio.Ptr(false), Logger: slog.New(slog.DiscardHandler)})
+		HandleSignals: tasalio.Ptr(false), MaxLogsPerSecond: tasalio.Ptr(0), Logger: slog.New(slog.DiscardHandler)})
 	b.Cleanup(func() { c.Close(time.Second) })
 	return c
 }

@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	github.com/rs/zerolog v1.32.0
-	github.com/tasalio/go v0.2.1
+	github.com/tasalio/go v0.3.0
 )
 
 require (

@@ -10,10 +10,12 @@
     "server",
     "otlp",
     "heartbeats",
+    "scheduler",
     "config"
   ],
   "skipped": {
     "the same arguments on a scope the client handed out": "Go hands out no scope object: the scope lives in context.Context and every setter is a Client method, which the case 'null in place of every argument' already runs.",
-    "a promise handed to the SDK that rejects, already handled by the caller": "Go has no promises and the SDK takes no pending work; a capture never waits on anything the caller started."
+    "a promise handed to the SDK that rejects, already handled by the caller": "Go has no promises and the SDK takes no pending work; a capture never waits on anything the caller started.",
+    "a framework proxy is sent as its type name": "Go's frameworks have no context-local proxy: the request is a value passed to the handler, and an unknown value is already sent as its type name ('side_effect' runs that)."
   }
 }

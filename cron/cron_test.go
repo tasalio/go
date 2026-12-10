@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sync"
@@ -96,5 +97,42 @@ func TestSchedules(t *testing.T) {
 	}
 	if got := monitorOf("0 0 ? * MON#1", time.Local); got != nil {
 		t.Errorf("a spec with no five-field form gave %+v", got)
+	}
+}
+
+func syncOrders() {}
+
+type exporter struct{}
+
+func (*exporter) Run() {}
+
+func TestEveryJobChecksInByItsNameUnderHeartbeatsAll(t *testing.T) {
+	sent := &record{}
+	client := tasalio.New(tasalio.Options{Key: "tsl_sk_x", Host: "https://ingest.test", Transport: sent, HandleSignals: tasalio.Ptr(false),
+		Environment: "production", Heartbeats: tasalio.HeartbeatsAll})
+	defer client.Close(0)
+	c := Wrap(cron.New(), client)
+	var ids []cron.EntryID
+	for _, add := range []func() (cron.EntryID, error){
+		func() (cron.EntryID, error) { return c.AddFunc("0 3 * * *", syncOrders) },
+		func() (cron.EntryID, error) { return c.AddJob("@hourly", &exporter{}) },
+		func() (cron.EntryID, error) { return c.AddFunc("0 4 * * *", func() {}) },
+	} {
+		id, err := add()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		c.Entry(id).Job.Run()
+	}
+	client.Flush(0)
+	var got []string
+	for _, in := range sent.checkIns {
+		got = append(got, in["handle"].(string)+" "+in["status"].(string))
+	}
+	if want := []string{"sync-orders start", "sync-orders ok", "exporter start", "exporter ok"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("check-ins %q, want %q: a closure has no name to check in by", got, want)
 	}
 }
