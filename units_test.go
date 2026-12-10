@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
@@ -388,3 +390,138 @@ func TestOTLPValues(t *testing.T) {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
+
+func scripted1(t *testing.T, o Options, script ...scripted) (*Client, *[]wire) {
+	sent := &[]wire{}
+	o.Key, o.Host, o.HandleSignals, o.FlushIntervalMs = "tsl_sk_x", "https://ingest.test", Ptr(false), 600000
+	o.Transport = &mock{client: "default", script: &script, sent: sent, config: map[string]any{}}
+	if o.Logger == nil {
+		o.Logger = slog.New(slog.DiscardHandler)
+	}
+	c := New(o)
+	<-c.configLoaded
+	t.Cleanup(func() { c.Close(time.Millisecond) })
+	return c, sent
+}
+
+func queued(c *Client) (errs, events, logs, spans int) {
+	c.q.mu.Lock()
+	defer c.q.mu.Unlock()
+	return len(c.q.errs.items), len(c.q.batch.items), len(c.q.logs.items), len(c.q.spans.items)
+}
+
+func TestQueueCaps(t *testing.T) {
+	kb := map[string]any{"pad": strings.Repeat("x", 1000)}
+	t.Run("bytes go oldest span, then log, then event, and an error last", func(t *testing.T) {
+		c, _ := scripted1(t, Options{MaxQueueBytes: 4500, FlushAt: 1 << 30})
+		for _, cat := range []string{"error", "event", "log", "span"} {
+			c.q.add(cat, kb)
+		}
+		for i, want := range [][4]int{{1, 2, 1, 0}, {1, 3, 0, 0}, {1, 3, 0, 0}, {1, 3, 0, 0}} {
+			c.q.add("event", kb)
+			e, ev, l, s := queued(c)
+			if got := [4]int{e, ev, l, s}; got != want {
+				t.Fatalf("after %d more events the queue holds errors, events, logs, spans %v, want %v", i+1, got, want)
+			}
+		}
+		if c.q.add("log", kb) {
+			t.Error("a log with no log or span to push out was queued in place of an event")
+		}
+		for range 4 {
+			c.q.add("error", kb)
+		}
+		if e, ev, _, _ := queued(c); e != 4 || ev != 0 {
+			t.Errorf("errors pushed out %d events and kept %d errors, want every event gone before the first error", 3-ev, e)
+		}
+		if c.q.size > 4500 {
+			t.Errorf("the queue holds %d bytes past a cap of 4500", c.q.size)
+		}
+	})
+	t.Run("logs and spans have queues of their own", func(t *testing.T) {
+		c, _ := scripted1(t, Options{MaxQueueSize: 3, FlushAt: 1 << 30})
+		for range 3 {
+			c.q.add("event", kb)
+		}
+		for range 5 {
+			c.q.add("log", kb)
+			c.q.add("span", kb)
+		}
+		c.q.add("error", kb)
+		if e, ev, l, s := queued(c); e != 1 || ev != 2 || l != 3 || s != 3 {
+			t.Errorf("the queue holds %d errors, %d events, %d logs, %d spans; want 1, 2, 3, 3", e, ev, l, s)
+		}
+	})
+}
+
+func TestABatchHalvesAfterATimeoutAndReturnsOnceAccepted(t *testing.T) {
+	c, sent := scripted1(t, Options{MaxBatchSize: 8, FlushAt: 1 << 30}, scripted{Status: 0}, scripted{Status: 0}, scripted{Status: 0})
+	for range 8 {
+		c.Track(context.Background(), "e", nil)
+	}
+	if c.Flush(0) || c.q.batch.limit != 1 {
+		t.Fatalf("after three failed attempts the next batch is %d records, want 1", c.q.batch.limit)
+	}
+	if !c.Flush(0) || c.q.batch.limit != 8 {
+		t.Errorf("after an accepted request the batch is %d records, want 8 again", c.q.batch.limit)
+	}
+	var sizes []int
+	for _, w := range *sent {
+		sizes = append(sizes, len(anyList(anyMap(w.body)["batch"])))
+		if _, ok := anyMap(w.body)["sent_at"].(string); !ok {
+			t.Error("a batch went without sent_at")
+		}
+	}
+	if fmt.Sprint(sizes) != "[8 8 8 1 7]" {
+		t.Errorf("batches of %v records, want [8 8 8 1 7]", sizes)
+	}
+}
+
+func TestOneErrorShapeIsSentMaxErrorsPerMinuteTimes(t *testing.T) {
+	c, sent := scripted1(t, Options{MaxErrorsPerMinute: 3})
+	for i := range 5 {
+		c.CaptureException(context.Background(), errors.New("boom"), Call{UserID: "user_" + strconv.Itoa(i)})
+	}
+	c.Flush(0)
+	r := &run{sent: *sent}
+	if got := len(r.items("", "/v1/errors", "item")); got != 3 {
+		t.Errorf("%d occurrences sent, want 3", got)
+	}
+	if !strings.Contains((*sent)[len(*sent)-1].raw+(*sent)[0].raw, `"reason":"ratelimit"`) {
+		t.Error("the occurrences past the valve were not counted as ratelimit")
+	}
+}
+
+func TestACrawlerMakesNoSpanAndItsErrorsAreKept(t *testing.T) {
+	c, sent := scripted1(t, Options{})
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Googlebot/2.1)")
+	c.Serve(req, nil, func(r *http.Request) int {
+		c.CaptureMessage(r.Context(), "seen by a crawler")
+		return 200
+	})
+	c.Flush(0)
+	r := &run{sent: *sent}
+	if spans, errs := len(r.items("", "/v1/traces", "item")), len(r.items("", "/v1/errors", "item")); spans != 0 || errs != 1 {
+		t.Errorf("a crawler's request sent %d spans and %d errors, want 0 and 1", spans, errs)
+	}
+}
+
+func TestATraceHeaderTheAppSetIsKept(t *testing.T) {
+	c, _ := scripted1(t, Options{TracePropagationTargets: []string{"api.test"}})
+	var got http.Header
+	rt := c.RoundTripper(roundTrip(func(r *http.Request) (*http.Response, error) {
+		got = r.Header
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	}))
+	req := httptest.NewRequest("GET", "https://api.test/x", nil).WithContext(c.EnterScope(context.Background()))
+	req.Header.Set("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+	req.Header.Set("baggage", "team=checkout")
+	rt.RoundTrip(req)
+	if len(got.Values("traceparent")) != 1 || got.Get("traceparent") != "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01" || got.Get("baggage") != "team=checkout" {
+		t.Errorf("the app's own trace headers were changed: %v %v", got.Values("traceparent"), got.Values("baggage"))
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

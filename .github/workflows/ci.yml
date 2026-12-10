@@ -27,8 +27,32 @@ jobs:
       - name: unit tests, spec fixtures, fault injection and the goroutine-leak check
         shell: bash
         run: go test -count=1 $([ "$RUNNER_OS" = Windows ] || echo -race) ./...
+      - name: allocations, queue size and connections inside their budgets (spec section 27)
+        run: go test -count=1 -run '^TestBudgets$' -v .
       - name: benchmarks build and run
-        run: go test -run '^$' -bench . -benchtime 100x ./...
+        run: go test -run '^$' -bench . -benchmem -benchtime 100x ./...
+
+  benchmarks:
+    name: benchmarks against the base branch
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: head
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.base_ref }}
+          path: base
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+          cache: false
+      - name: counters fail at the base plus 10%, timings at twice the base
+        run: |
+          (cd base && go test -run '^$' -bench . -benchmem -benchtime 500x -count 5 . > ../base.txt)
+          (cd head && go test -run '^$' -bench . -benchmem -benchtime 500x -count 5 . > ../head.txt)
+          cd head && go run ./internal/benchcmp ../base.txt ../head.txt
 
   modules:
     name: integrations (Go ${{ matrix.go }}, frameworks at ${{ matrix.frameworks }})
