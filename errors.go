@@ -387,7 +387,11 @@ func (c *Client) tags(in map[string]any) map[string]any {
 		if len(out) == 32 {
 			break
 		}
-		out[clip(k, 32)] = clip(fmt.Sprint(in[k]), 200)
+		if c.redacted(k) {
+			out[clip(k, 32)] = "[Filtered]"
+		} else {
+			out[clip(k, 32)] = clip(fmt.Sprint(in[k]), 200)
+		}
 	}
 	return out
 }

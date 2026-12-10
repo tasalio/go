@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+### Fixes
+
+- Tags, from `Options.Tags`, `SetTag` or a call's `Tags`, and traits passed to `Identify` or `SetTraits` now read `[Filtered]` under a key matching the redaction list or `RedactedKeys`, like properties, context, breadcrumb data, span and log attributes already did.
+
 ## 0.2.0
 
 Implements SDK spec 1.4.0.

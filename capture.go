@@ -385,6 +385,13 @@ func (c *Client) identify(user, device string, set, setOnce map[string]any, unse
 	for _, d := range drops {
 		c.warn("trait:"+d.Key+d.Code, fmt.Sprintf("trait %q dropped: %s", d.Key, d.Code))
 	}
+	for _, m := range []map[string]any{s, once} {
+		for k := range m {
+			if c.redacted(k) {
+				m[k] = "[Filtered]"
+			}
+		}
+	}
 	entry := map[string]any{"user_id": user}
 	put(entry, "device_id", device)
 	if len(s) > 0 {

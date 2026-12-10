@@ -383,3 +383,29 @@ func TestTheSelfTestContextIsHeldBackByNoSampleRate(t *testing.T) {
 		t.Errorf("a sample rate of 0 let something through:\n%s", sent)
 	}
 }
+
+func TestEverySurfaceFiltersRedactedKeys(t *testing.T) {
+	v := func(n int) string { return strings.Repeat("z", 9) + fmt.Sprint(n) } // a literal would show in the source context
+	in := newIngest(t, "ok")
+	c := client(t, in.URL, tasalio.Options{Tags: map[string]string{"deploy_token": v(0)}})
+	c.WithScope(context.Background(), func(ctx context.Context) error {
+		c.Identify(ctx, "u1", map[string]any{"password": v(1)}, map[string]any{"api_key": v(2)})
+		c.Register(ctx, map[string]any{"session_id": v(4)})
+		c.Track(ctx, "signed_in", map[string]any{"secret": v(3)})
+		c.SetTag(ctx, "auth", v(5))
+		c.SetContext(ctx, "cookie", v(6))
+		c.AddBreadcrumb(ctx, tasalio.Breadcrumb{Message: "m", Data: map[string]any{"jwt": v(7)}})
+		c.Logger().InfoContext(ctx, "log", "csrf", v(8))
+		c.CaptureException(ctx, errors.New("x"), tasalio.Call{Tags: map[string]string{"bearer": v(9)}, Context: map[string]any{"pwd": v(10)}})
+		c.SendSpan(tasalio.SpanData{TraceID: strings.Repeat("a", 32), SpanID: strings.Repeat("b", 16), Name: "s", Start: time.Now(), End: time.Now(), Attributes: map[string]any{"credential": v(11)}})
+		return nil
+	})
+	c.Flush(time.Second)
+	s := in.sent()
+	if strings.Contains(s, "zzzzzzzzz") {
+		t.Errorf("sent a redacted value:\n%s", s)
+	}
+	if n := strings.Count(s, "[Filtered]"); n < 12 {
+		t.Errorf("%d values filtered, want 12:\n%s", n, s)
+	}
+}
