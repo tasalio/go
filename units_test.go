@@ -485,6 +485,71 @@ func TestABatchHalvesAfterATimeoutAndReturnsOnceAccepted(t *testing.T) {
 	}
 }
 
+// The same sockets on every OS: a reset and a timeout halve the batch, a refused connection does not.
+func TestABatchHalvesAfterARealResetOrTimeoutAndNotARefusal(t *testing.T) {
+	serve := func(h http.HandlerFunc) string {
+		s := httptest.NewServer(h)
+		t.Cleanup(s.Close)
+		return s.URL
+	}
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	for _, tc := range []struct {
+		name      string
+		host      string
+		timeoutMs int
+		want      int
+	}{
+		{"reset", serve(func(w http.ResponseWriter, r *http.Request) {
+			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+				conn.(*net.TCPConn).SetLinger(0)
+				conn.Close()
+			}
+		}), 5000, 4},
+		{"timeout", serve(func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			if r.URL.Path != "/v1/config" {
+				<-r.Context().Done()
+			}
+		}), 300, 4},
+		{"refused", gone.URL, 5000, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New(Options{Key: "tsl_sk_x", Host: tc.host, MaxBatchSize: 8, FlushAt: 1 << 30, FlushIntervalMs: 600000, RequestTimeoutMs: tc.timeoutMs,
+				HandleSignals: Ptr(false), Logger: slog.New(slog.DiscardHandler)})
+			t.Cleanup(func() { c.Close(time.Millisecond) })
+			for range 8 {
+				c.Track(context.Background(), "e", nil)
+			}
+			if c.Flush(10*time.Second) || c.q.batch.limit != tc.want {
+				t.Errorf("after a %s the next batch is %d records, want %d", tc.name, c.q.batch.limit, tc.want)
+			}
+		})
+	}
+}
+
+// Windows' clock moves in steps of up to 15.6 ms, so an Init quicker than one step measures 0.
+func TestTheTimeInitTookIsReportedWhenItMeasuresZero(t *testing.T) {
+	c, sent := scripted1(t, Options{})
+	c.q.initMs = 0
+	c.Track(context.Background(), "e", nil)
+	c.Flush(0)
+	c.Track(context.Background(), "e", nil)
+	c.Flush(0)
+	overhead := func(i int) map[string]any {
+		return anyMap(anyMap(anyMap((*sent)[i].body)["client_report"])["overhead"])
+	}
+	if len(*sent) != 2 {
+		t.Fatalf("%d requests, want 2", len(*sent))
+	}
+	if got, ok := overhead(0)["init_ms"]; !ok || got != 0.0 {
+		t.Errorf("the first request reports init_ms %v, want 0", got)
+	}
+	if overhead(1) != nil {
+		t.Errorf("init_ms is reported once; the second request carries %v", overhead(1))
+	}
+}
+
 func TestOneErrorShapeIsSentMaxErrorsPerMinuteTimes(t *testing.T) {
 	c, sent := scripted1(t, Options{MaxErrorsPerMinute: 3})
 	for i := range 5 {

@@ -435,10 +435,10 @@ func (s *sender) cost() map[string]any {
 		return nil
 	}
 	cost := map[string]any{"queue_high_water": s.high, "requests": s.requests, "bytes_raw": s.bytesRaw, "bytes_sent": s.bytesSent}
-	if s.initMs > 0 {
+	if s.costAt.IsZero() {
 		cost["init_ms"] = math.Round(s.initMs*1000) / 1000
 	}
-	s.costAt, s.high, s.requests, s.bytesRaw, s.bytesSent, s.initMs = time.Now(), 0, 0, 0, 0, 0
+	s.costAt, s.high, s.requests, s.bytesRaw, s.bytesSent = time.Now(), 0, 0, 0, 0
 	return cost
 }
 
