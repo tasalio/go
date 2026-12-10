@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	github.com/gofiber/fiber/v2 v2.52.0
-	github.com/tasalio/go v0.3.0
+	github.com/tasalio/go v0.3.1
 )
 
 require (
