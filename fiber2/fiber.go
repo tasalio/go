@@ -3,45 +3,47 @@
 package tasaliofiber
 
 import (
-	"errors"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
 	tasalio "github.com/tasalio/go"
-	"github.com/valyala/fasthttp/fasthttpadaptor"
 )
 
 // New returns Fiber middleware that gives each request a fresh scope from its headers and cookies,
 // a SERVER span named by its route, reports a panic before Fiber's recover middleware sees it, and
-// reports an error a handler returns when it becomes a 5xx. Handlers reach the scope through
+// reports an error a handler returns when it becomes a 5xx. The app's ErrorHandler answers a returned
+// error inside this middleware, as it does inside Fiber's own logger, so the span and the report follow
+// the status it chose. The request body is never touched. Handlers reach the scope through
 // c.UserContext(). Without a client it uses tasalio.Default().
 func New(client ...*tasalio.Client) fiber.Handler {
-	return func(f *fiber.Ctx) (err error) {
-		c := tasalio.Default()
+	return func(f *fiber.Ctx) error {
+		var c *tasalio.Client
 		if len(client) > 0 && client[0] != nil {
 			c = client[0]
+		} else {
+			c = tasalio.Default()
 		}
-		r := &http.Request{}
-		if fasthttpadaptor.ConvertRequest(f.Context(), r, true) != nil {
-			return f.Next()
+		// Fiber's strings live in a buffer the next request reuses, so what the scope keeps is copied.
+		r := &http.Request{Method: f.Method(), Host: string(f.Context().Host()), URL: &url.URL{Path: strings.Clone(f.Path())}, Header: http.Header{}}
+		for name, values := range f.GetReqHeaders() {
+			for _, value := range values {
+				r.Header.Add(name, strings.Clone(value))
+			}
 		}
-		r = r.WithContext(f.UserContext())
-		c.Serve(r, func() string { return f.Route().Path }, func(r *http.Request) int {
+		c.Serve(r.WithContext(f.UserContext()), func() string { return f.Route().Path }, func(r *http.Request) int {
 			f.SetUserContext(r.Context())
-			err = f.Next()
+			failure := f.Next()
+			if failure != nil && f.App().ErrorHandler(f, failure) != nil {
+				_ = f.SendStatus(http.StatusInternalServerError)
+			}
 			status := f.Response().StatusCode()
-			if err != nil {
-				status = http.StatusInternalServerError
-				var fe *fiber.Error
-				if errors.As(err, &fe) {
-					status = fe.Code
-				}
-				if status >= 500 {
-					c.CaptureException(r.Context(), err, tasalio.Call{Mechanism: "framework"})
-				}
+			if failure != nil && status >= 500 {
+				c.CaptureException(r.Context(), failure, tasalio.Call{Mechanism: "framework"})
 			}
 			return status
 		})
-		return err
+		return nil
 	}
 }

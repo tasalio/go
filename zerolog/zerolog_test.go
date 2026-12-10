@@ -47,3 +47,14 @@ func TestWriter(t *testing.T) {
 		log.Error().Err(errors.New("card declined")).Int("cents", 500).Msg("charge failed")
 	})
 }
+
+func TestLevelOffSendsNoLogs(t *testing.T) {
+	sent := record{}
+	c := tasalio.New(tasalio.Options{Key: "tsl_sk_x", Host: "https://ingest.test", Transport: sent, LogLevel: tasalio.LevelOff})
+	log := zerolog.New(Writer(c))
+	log.Error().Msg("charge failed")
+	c.Flush(0)
+	if sent["/v1/logs"] != "" {
+		t.Errorf("LogLevel off sent %s", sent["/v1/logs"])
+	}
+}

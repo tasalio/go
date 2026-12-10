@@ -525,3 +525,15 @@ func TestATraceHeaderTheAppSetIsKept(t *testing.T) {
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestOneFailureCapturedAtTwoSitesIsOneShape(t *testing.T) {
+	at := func(fn string) map[string]any {
+		return map[string]any{"type": "*errors.errorString", "value": "ledger down", "stack": []map[string]any{{"function": fn}}}
+	}
+	if shapeOf(at("handler"), true) != shapeOf(at("adapter"), true) {
+		t.Error("an error with no stack of its own has a shape per place it was captured")
+	}
+	if shapeOf(at("charge"), false) == shapeOf(at("refund"), false) {
+		t.Error("errors raised in two functions share a shape")
+	}
+}

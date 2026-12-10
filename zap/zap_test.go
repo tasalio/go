@@ -47,3 +47,13 @@ func TestCore(t *testing.T) {
 		log.Error("charge failed", zap.Error(errors.New("card declined")), zap.Int("cents", 500))
 	})
 }
+
+func TestLevelOffSendsNoLogs(t *testing.T) {
+	sent := record{}
+	c := tasalio.New(tasalio.Options{Key: "tsl_sk_x", Host: "https://ingest.test", Transport: sent, LogLevel: tasalio.LevelOff})
+	zap.New(Core(c)).Error("charge failed")
+	c.Flush(0)
+	if sent["/v1/logs"] != "" {
+		t.Errorf("LogLevel off sent %s", sent["/v1/logs"])
+	}
+}

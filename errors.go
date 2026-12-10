@@ -334,10 +334,7 @@ func (c *Client) report(ctx context.Context, set *settings, exs []map[string]any
 	if !ok {
 		c.warn("invalid-call-id", "an error named a user or device that is not an id; it is sent without identity")
 	}
-	shape := typ + "\x00" + msg
-	if fr, _ := exs[0]["stack"].([]map[string]any); len(fr) > 0 {
-		shape += "\x00" + fmt.Sprint(fr[len(fr)-1]["function"])
-	}
+	shape := shapeOf(exs[0], synthetic)
 	if c.repeat(shape + "\x00" + user + "\x00" + device) {
 		c.q.count("deduplicated", "error", 1)
 		return ""
@@ -405,6 +402,17 @@ func (c *Client) report(ctx context.Context, set *settings, exs []map[string]any
 		return ""
 	}
 	return id
+}
+
+// shapeOf is what makes two errors the same error: type, message and the function that raised it. A stack
+// taken where the error was captured says nothing of where it arose, so one failure the app and a
+// framework adapter both report is still one.
+func shapeOf(ex map[string]any, synthetic bool) string {
+	shape := fmt.Sprint(ex["type"], "\x00", ex["value"])
+	if fr, _ := ex["stack"].([]map[string]any); len(fr) > 0 && !synthetic {
+		shape += "\x00" + fmt.Sprint(fr[len(fr)-1]["function"])
+	}
+	return shape
 }
 
 // problem is a /v1/errors item.

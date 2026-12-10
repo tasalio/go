@@ -14,9 +14,11 @@ import (
 // uses tasalio.Default().
 func New(client ...*tasalio.Client) gin.HandlerFunc {
 	return func(g *gin.Context) {
-		c := tasalio.Default()
+		var c *tasalio.Client
 		if len(client) > 0 && client[0] != nil {
 			c = client[0]
+		} else {
+			c = tasalio.Default()
 		}
 		c.Serve(g.Request, g.FullPath, func(r *http.Request) int {
 			g.Request = r
