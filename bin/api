@@ -1,6 +1,6 @@
 #!/bin/sh
 # Prints the public API of every package. CI diffs it against api.txt; run `bin/api > api.txt` after a deliberate change.
 cd "$(dirname "$0")/.."
-for m in . gin echo echo4 fiber fiber2 otel zap zerolog; do
+for m in . gin echo echo4 fiber fiber2 otel zap zerolog cron; do
   (cd $m && echo "== $(go list -m)" && go doc -all .)
 done

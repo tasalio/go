@@ -6,7 +6,7 @@ permissions:
 
 env:
   GOTOOLCHAIN: local
-  MODULES: gin echo echo4 fiber fiber2 otel zap zerolog
+  MODULES: gin echo echo4 fiber fiber2 otel zap zerolog cron
 
 jobs:
   core:
