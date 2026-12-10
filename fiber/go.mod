@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	github.com/gofiber/fiber/v3 v3.0.0
-	github.com/tasalio/go v0.2.0
+	github.com/tasalio/go v0.2.1
 	github.com/valyala/fasthttp v1.69.0
 )
 
