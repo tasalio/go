@@ -409,3 +409,18 @@ func TestEverySurfaceFiltersRedactedKeys(t *testing.T) {
 		t.Errorf("%d values filtered, want 12:\n%s", n, s)
 	}
 }
+
+func TestSpansFromAnotherTracerKeepTheirIdentity(t *testing.T) {
+	in := newIngest(t, "ok")
+	c := client(t, in.URL, tasalio.Options{})
+	c.SendSpan(tasalio.SpanData{TraceID: strings.Repeat("a", 32), SpanID: strings.Repeat("b", 16), Name: "s", Start: time.Now(), End: time.Now(),
+		Attributes: map[string]any{"user.id": "u1", "session.id": "s1", "device.id": "d1", "session.token": "t1"}})
+	c.Flush(time.Second)
+	s := in.sent()
+	for _, want := range []string{`"key":"user.id","value":{"stringValue":"u1"}`, `"key":"session.id","value":{"stringValue":"s1"}`,
+		`"key":"device.id","value":{"stringValue":"d1"}`, `"key":"session.token","value":{"stringValue":"[Filtered]"}`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("sent no %s:\n%s", want, s)
+		}
+	}
+}

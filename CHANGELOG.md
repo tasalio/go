@@ -5,6 +5,7 @@
 ### Fixes
 
 - Tags, from `Options.Tags`, `SetTag` or a call's `Tags`, and traits passed to `Identify` or `SetTraits` now read `[Filtered]` under a key matching the redaction list or `RedactedKeys`, like properties, context, breadcrumb data, span and log attributes already did.
+- Spans from an existing OpenTelemetry setup keep their `user.id`, `session.id` and `device.id`. `session.id` was sent as `[Filtered]` because it holds the word `session`; every other attribute is still redacted.
 
 ## 0.2.0
 

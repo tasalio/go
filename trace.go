@@ -140,6 +140,12 @@ func (c *Client) SendSpan(d SpanData) {
 	item := map[string]any{"traceId": d.TraceID, "spanId": d.SpanID, "name": clip(d.Name, 512), "kind": d.Kind,
 		"startTimeUnixNano": strconv.FormatInt(d.Start.UnixNano(), 10), "endTimeUnixNano": strconv.FormatInt(d.End.UnixNano(), 10),
 		"attributes": c.cleanMap(d.Attributes), "status": map[string]any{"code": 0}}
+	// The span's identity is what links it to a person; "session" in session.id would filter it.
+	for _, k := range []string{"user.id", "session.id", "device.id"} {
+		if v, ok := d.Attributes[k]; ok {
+			item["attributes"].(map[string]any)[k] = c.clean(v, 2)
+		}
+	}
 	put(item, "parentSpanId", d.ParentSpanID)
 	if d.Failed {
 		item["status"] = map[string]any{"code": 2}
