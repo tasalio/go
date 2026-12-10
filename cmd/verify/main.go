@@ -47,7 +47,7 @@ func main() {
 	c.Logger().InfoContext(ctx, "tasalio verify: a test log")
 	c.StartSpan(ctx, "tasalio verify", func(context.Context) error { return nil })
 	if token := os.Getenv("TASALIO_HEARTBEAT"); token != "" {
-		c.CheckIn(ctx, token, "ok", "")
+		c.CheckIn(ctx, token, "ok")
 	}
 	ok := c.Close(15 * time.Second)
 	var missing []string

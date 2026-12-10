@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -21,7 +23,7 @@ const Version = "0.2.1"
 
 const (
 	lib         = "tasalio-go"
-	specVersion = "1.4.0"
+	specVersion = "1.5.0"
 	userAgent   = lib + "/" + Version
 )
 
@@ -44,24 +46,40 @@ type Options struct {
 
 	FlushAt           int // Default 100
 	FlushIntervalMs   int // Default 5000
-	MaxQueueSize      int // Default 1000
-	RequestTimeoutMs  int // Default 10000
+	MaxQueueSize      int // Records queued. Default 10000
+	MaxQueueBytes     int // Bytes queued. Default 16 MiB
+	MaxBatchSize      int // Records in one request. Default 1000, and 50 errors
+	RequestTimeoutMs  int // One deadline for a whole request. Default 10000
 	ShutdownTimeoutMs int // Default 2000
 
-	SendDefaultPii bool
-	RedactedKeys   []string          // Added to the built-in list
-	IgnoreErrors   []string          // Substrings, or /patterns/, matched against type and message
-	Tags           map[string]string // Tags every scope starts with, kept by Reset
+	HandleSignals *bool // TASALIO_HANDLE_SIGNALS. Flush on SIGTERM and SIGINT, then end as the signal would have. Default true
+	Heartbeats    *bool // TASALIO_HEARTBEATS. Default true, and false when Environment is development, dev, local, test or testing
+
+	SendDefaultPii     bool
+	RedactedKeys       []string          // Added to the built-in list: words, or /patterns/ matched against the whole key
+	RedactValues       []string          // Literal strings of 8 bytes or more, filtered wherever they appear
+	RedactEnvValues    *bool             // Filter the values of environment variables named like secrets. Default true
+	RequestHeaders     []string          // Request headers sent with an error besides the seven safe ones
+	SourceContextLines *int              // Source lines sent around each in-app frame. Default 5; 0 sends none
+	ServerName         string            // Sent as the host name, which is never read from the machine
+	MaxErrorsPerMinute int               // Occurrences of one error sent a minute. Default 100
+	IgnoreErrors       []string          // Substrings, or /patterns/, matched against type and message
+	Tags               map[string]string // Tags every scope starts with, kept by Reset
 
 	// Hooks get the wire item and return it, changed or not, or nil to drop it.
 	BeforeSend, BeforeTrack, BeforeBreadcrumb, BeforeSendLog, BeforeSendSpan func(map[string]any) map[string]any
 
 	TracePropagationTargets []string // Hosts that get traceparent and baggage on outgoing requests
 
-	LogLevel  slog.Level        // The lowest slog level sent as a log. Default Info
+	LogLevel         slog.Leveler // TASALIO_LOG_LEVEL. The lowest level sent as a log. Default Info; LevelOff sends none
+	MaxLogsPerSecond *int         // TASALIO_MAX_LOGS_PER_SECOND. Default 1000; 0 turns the valve off
+
 	Logger    *slog.Logger      // Where the SDK writes its own messages. Default slog.Default()
 	Transport http.RoundTripper // Default a clone of http.DefaultTransport
 }
+
+// LevelOff as Options.LogLevel sends no log records.
+const LevelOff = slog.Level(math.MaxInt32)
 
 // Ptr returns a pointer to v, for the pointer fields of Options.
 func Ptr[T any](v T) *T { return &v }
@@ -135,17 +153,28 @@ func (c *Client) ms(v int, def int) time.Duration {
 	return time.Duration(v) * time.Millisecond
 }
 
-func detectRelease() string {
-	for _, name := range []string{"TASALIO_RELEASE", "VERCEL_GIT_COMMIT_SHA", "CF_PAGES_COMMIT_SHA", "RENDER_GIT_COMMIT", "RAILWAY_GIT_COMMIT_SHA",
-		"HEROKU_BUILD_COMMIT", "HEROKU_SLUG_COMMIT", "SOURCE_VERSION", "CODEBUILD_RESOLVED_SOURCE_VERSION", "COMMIT_REF", "GITHUB_SHA", "CI_COMMIT_SHA"} {
+// releaseNames are read in this order (spec section 23): the app's own, the hosting platforms, CI, the generic names.
+var releaseNames = []string{"TASALIO_RELEASE",
+	"VERCEL_GIT_COMMIT_SHA", "CF_PAGES_COMMIT_SHA", "RENDER_GIT_COMMIT", "RAILWAY_GIT_COMMIT_SHA", "HEROKU_SLUG_COMMIT", "HEROKU_BUILD_COMMIT", "SOURCE_VERSION",
+	"GITHUB_SHA", "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA", "CI_COMMIT_SHA", "BITBUCKET_COMMIT", "CIRCLE_SHA1", "BUILD_SOURCEVERSION", "CODEBUILD_RESOLVED_SOURCE_VERSION",
+	"AWS_COMMIT_ID", "BUILDKITE_COMMIT", "DRONE_COMMIT_SHA", "SEMAPHORE_GIT_SHA", "CIRRUS_CHANGE_IN_REPO", "CM_COMMIT", "GIT_CLONE_COMMIT_HASH", "TRAVIS_PULL_REQUEST_SHA", "COMMIT_REF",
+	"GIT_COMMIT", "BUILD_VCS_NUMBER"}
+
+var unexpanded = regexp.MustCompile(`^\$(\w+|\{\w+\})$`)
+
+// detectRelease skips an empty value and a template nobody expanded: $NAME, ${NAME} or the variable's own name.
+func detectRelease(getenv func(string) string) string {
+	for _, name := range releaseNames {
 		if name == "GITHUB_SHA" {
-			if v := pullRequestHead(); v != "" {
+			if v := pullRequestHead(getenv); v != "" {
 				return v
 			}
 		}
-		if v := env(name); v != "" {
-			return v
+		v := strings.TrimSpace(getenv(name))
+		if v == "" || v == name || unexpanded.MatchString(v) {
+			continue
 		}
+		return v
 	}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, s := range info.Settings {
@@ -158,11 +187,11 @@ func detectRelease() string {
 }
 
 // pullRequestHead is the head commit of a GitHub Actions pull request run, whose GITHUB_SHA is a merge commit.
-func pullRequestHead() string {
-	if !strings.HasPrefix(env("GITHUB_EVENT_NAME"), "pull_request") {
+func pullRequestHead(getenv func(string) string) string {
+	if !strings.HasPrefix(getenv("GITHUB_EVENT_NAME"), "pull_request") {
 		return ""
 	}
-	b, err := os.ReadFile(env("GITHUB_EVENT_PATH"))
+	b, err := os.ReadFile(getenv("GITHUB_EVENT_PATH"))
 	if err != nil {
 		return ""
 	}
@@ -204,14 +233,17 @@ func WithScope(ctx context.Context, fn func(context.Context) error) error {
 }
 func EnterScope(ctx context.Context) context.Context   { return Default().EnterScope(ctx) }
 func ScopeFromRequest(r *http.Request) context.Context { return Default().ScopeFromRequest(r) }
-func CheckIn(ctx context.Context, token, status, runID string) {
-	Default().CheckIn(ctx, token, status, runID)
+func CheckIn(ctx context.Context, handle, status string, opts ...CheckInOptions) {
+	Default().CheckIn(ctx, handle, status, opts...)
 }
-func WithHeartbeat(ctx context.Context, token string, fn func(context.Context) error) error {
-	return Default().WithHeartbeat(ctx, token, fn)
+func WithHeartbeat(ctx context.Context, handle string, fn func(context.Context) error, opts ...CheckInOptions) error {
+	return Default().WithHeartbeat(ctx, handle, fn, opts...)
 }
-func StartSpan(ctx context.Context, name string, fn func(context.Context) error) error {
-	return Default().StartSpan(ctx, name, fn)
+func StartHeartbeat(handle string, opts ...CheckInOptions) *Heartbeat {
+	return Default().StartHeartbeat(handle, opts...)
+}
+func StartSpan(ctx context.Context, name string, fn func(context.Context) error, call ...Call) error {
+	return Default().StartSpan(ctx, name, fn, call...)
 }
 func Middleware(next http.Handler) http.Handler { return &handler{next: next} }
 func RoundTripper(base http.RoundTripper) http.RoundTripper {

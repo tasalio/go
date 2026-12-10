@@ -198,15 +198,18 @@ func TestHeartbeatsNeverHoldUpTheJob(t *testing.T) {
 	c := client(t, in.URL, tasalio.Options{})
 	start := time.Now()
 	c.WithHeartbeat(context.Background(), "nightly", func(context.Context) error { return nil })
-	c.CheckIn(context.Background(), "nightly", "ok", "")
+	c.CheckIn(context.Background(), "nightly", "ok")
 	if took := time.Since(start); took > 100*time.Millisecond {
 		t.Errorf("the job waited %s on its heartbeat", took)
 	}
 	ok := newIngest(t, "ok")
 	c2 := client(t, ok.URL, tasalio.Options{})
 	c2.WithHeartbeat(context.Background(), "nightly", func(context.Context) error { return errors.New("failed") })
-	if !c2.Flush(time.Second) || !strings.Contains(ok.sent(), "/v1/check-ins/nightly/start") || !strings.Contains(ok.sent(), "/v1/check-ins/nightly/fail failed") {
-		t.Errorf("Flush did not send the pings in order:\n%s", ok.sent())
+	flushed := c2.Flush(time.Second)
+	sent := ok.sent()
+	began, failed := strings.Index(sent, `"status":"start"`), strings.Index(sent, `"output":"errors.errorString: failed"`)
+	if !flushed || began < 0 || failed < began {
+		t.Errorf("Flush did not send the check-ins in order:\n%s", ok.sent())
 	}
 }
 
@@ -218,7 +221,7 @@ func TestNoGoroutineOutlivesClose(t *testing.T) {
 		ctx := c.EnterScope(context.Background())
 		c.CaptureException(ctx, errors.New("x"))
 		c.Track(ctx, "y", nil)
-		c.CheckIn(ctx, "z", "ok", "")
+		c.CheckIn(ctx, "z", "ok")
 		c.Go(ctx, func(context.Context) {})
 		c.Close(time.Second)
 	}

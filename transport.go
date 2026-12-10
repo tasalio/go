@@ -9,7 +9,6 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"runtime"
 	"strconv"
 	"strings"
@@ -22,54 +21,95 @@ const maxBody = 5 << 20
 type entry struct {
 	cat   string
 	body  []byte
+	seq   uint64
 	tries int
+	gone  bool
 }
 
-// lane is one endpoint's queue.
+// lane is one endpoint's queue. limit is max, halved after each timeout or reset until a request is accepted.
 type lane struct {
-	path  string
-	cats  []string
-	max   int
-	items []*entry
+	path       string
+	cats       []string
+	max, limit int
+	items      []*entry
 }
 
 // sender owns the queues and the one policy for what each answer means (SPEC section 15).
 type sender struct {
-	c       *Client
-	mu      sync.Mutex
-	gate    chan struct{}
-	lanes   []*lane
-	byCat   map[string]*lane
-	counts  map[[2]string]int
-	until   map[string]time.Time
-	strikes map[string]int
-	stopped bool
-	billed  bool
-	plain   bool
-	lastRep time.Time
+	c                        *Client
+	mu                       sync.Mutex
+	gate                     chan struct{}
+	errs, batch, logs, spans *lane
+	lanes                    []*lane
+	byCat                    map[string]*lane
+	seq                      uint64
+	size, maxItems, maxBytes int
+	counts                   map[[2]string]int
+	until                    map[string]time.Time
+	strikes                  map[string]int
+	backoff                  map[string]bool // holds of the SDK's own schedule, which an explicit flush lifts
+	stopped                  bool
+	billed                   bool
+	plain                    bool
+	lastRep                  time.Time
+
+	// Used by one flush at a time, under gate.
+	raw, packed bytes.Buffer
+	zip         *gzip.Writer
+	context     []byte
+	resource    []byte
 }
 
 func newSender(c *Client) *sender {
-	errs := &lane{path: "/v1/errors", cats: []string{"error"}, max: 50}
-	batch := &lane{path: "/v1/batch", cats: []string{"event", "identify"}, max: 1000}
-	logs := &lane{path: "/v1/logs", cats: []string{"log"}, max: 1000}
-	spans := &lane{path: "/v1/traces", cats: []string{"span"}, max: 1000}
-	return &sender{c: c, gate: make(chan struct{}, 1), lanes: []*lane{errs, batch, logs, spans},
-		byCat:  map[string]*lane{"error": errs, "event": batch, "identify": batch, "log": logs, "span": spans},
-		counts: map[[2]string]int{}, until: map[string]time.Time{}, strikes: map[string]int{}}
+	s := &sender{c: c, gate: make(chan struct{}, 1), counts: map[[2]string]int{}, until: map[string]time.Time{}, strikes: map[string]int{}, backoff: map[string]bool{},
+		maxItems: pick(max(c.o.MaxQueueSize, 0), 10000), maxBytes: pick(max(c.o.MaxQueueBytes, 0), 16<<20)}
+	queue := func(path string, most int, cats ...string) *lane {
+		if c.o.MaxBatchSize > 0 {
+			most = min(most, c.o.MaxBatchSize)
+		}
+		return &lane{path: path, cats: cats, max: most, limit: most}
+	}
+	s.errs, s.batch = queue("/v1/errors", 50, "error"), queue("/v1/batch", 1000, "event", "identify")
+	s.logs, s.spans = queue("/v1/logs", 1000, "log"), queue("/v1/traces", 1000, "span")
+	s.lanes = []*lane{s.errs, s.batch, s.logs, s.spans}
+	s.byCat = map[string]*lane{"error": s.errs, "event": s.batch, "identify": s.batch, "log": s.logs, "span": s.spans}
+	s.context, _ = json.Marshal(map[string]any{"$lib": lib, "$lib_version": Version, "$spec": specVersion, "release": c.release, "environment": c.environment, "$runtime": "go", "$runtime_version": runtime.Version()})
+	s.resource, _ = json.Marshal(otlpAttrs(c.resource()))
+	return s
 }
 
 func (s *sender) count(reason, cat string, n int) {
-	if s == nil || n < 1 {
+	if s == nil || n < 1 || cat == "" {
 		return
 	}
-	s.c.debug(fmt.Sprintf("dropped %d %s (%s)", n, cat, reason))
+	if s.c.o.Debug {
+		s.c.debug(fmt.Sprintf("dropped %d %s (%s)", n, cat, reason))
+	}
 	s.mu.Lock()
 	s.counts[[2]string{reason, cat}] += n
 	s.mu.Unlock()
 }
 
-// add queues one record, serialised now so a hook's unserialisable result costs only that record.
+// evict drops a lane's oldest record. Callers hold s.mu.
+func (s *sender) evict(l *lane) {
+	e := l.items[0]
+	l.items[0] = nil
+	l.items = l.items[1:]
+	s.size -= len(e.body)
+	s.counts[[2]string{"queue_overflow", e.cat}]++
+}
+
+func oldest(lanes ...*lane) *lane {
+	for _, l := range lanes {
+		if len(l.items) > 0 {
+			return l
+		}
+	}
+	return nil
+}
+
+// add queues one record, serialised now so the queue's size in bytes is known. Events, identifies and
+// errors share one queue; logs and spans each have their own and never push the others out (SPEC section 16.1).
 func (s *sender) add(cat string, item map[string]any) bool {
 	b, err := marshal(item)
 	if err != nil || len(b) > maxBody {
@@ -84,24 +124,33 @@ func (s *sender) add(cat string, item map[string]any) bool {
 		return false
 	}
 	l := s.byCat[cat]
-	if len(l.items) >= s.c.maxQueue() {
-		s.counts[[2]string{"queue_overflow", l.items[0].cat}]++
-		l.items = l.items[1:]
+	own := l == s.logs || l == s.spans
+	if own && len(l.items) >= s.maxItems {
+		s.evict(l)
+	} else if !own && len(s.errs.items)+len(s.batch.items) >= s.maxItems {
+		s.evict(oldest(s.batch, s.errs))
 	}
-	l.items = append(l.items, &entry{cat: cat, body: b})
+	for s.size+len(b) > s.maxBytes {
+		victim := oldest(s.spans, s.logs)
+		if victim == nil && !own {
+			victim = oldest(s.batch, s.errs)
+		}
+		if victim == nil {
+			s.counts[[2]string{"queue_overflow", cat}]++
+			s.mu.Unlock()
+			return false
+		}
+		s.evict(victim)
+	}
+	s.seq++
+	l.items = append(l.items, &entry{cat: cat, body: b, seq: s.seq})
+	s.size += len(b)
 	n := len(l.items)
 	s.mu.Unlock()
 	if n >= s.c.flushAt {
 		s.c.poke()
 	}
 	return true
-}
-
-func (c *Client) maxQueue() int {
-	if c.o.MaxQueueSize > 0 {
-		return c.o.MaxQueueSize
-	}
-	return 1000
 }
 
 func marshal(v any) (b []byte, err error) {
@@ -135,12 +184,13 @@ func (s *sender) background(tick bool) {
 	if s.pending() > 0 || tick && reports {
 		ctx, cancel := context.WithTimeout(s.c.bg, s.c.shutdown)
 		defer cancel()
-		s.flush(ctx)
+		s.flush(ctx, false)
 	}
 }
 
-// flush answers whether every record queued at the call was accepted, by the time ctx ends.
-func (s *sender) flush(ctx context.Context) bool {
+// flush answers whether every record queued at the call was accepted, by the time ctx ends. One the app
+// asked for tries again at once what the SDK's own schedule was holding; a wait the server asked for stands.
+func (s *sender) flush(ctx context.Context, explicit bool) bool {
 	select {
 	case s.gate <- struct{}{}:
 	case <-ctx.Done():
@@ -149,24 +199,23 @@ func (s *sender) flush(ctx context.Context) bool {
 	}
 	defer func() { <-s.gate }()
 	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
-		return false
-	}
-	owed := map[*entry]bool{}
-	for _, l := range s.lanes {
-		for _, e := range l.items {
-			owed[e] = true
+	cut := s.seq
+	stopped := s.stopped
+	if explicit {
+		for cat, own := range s.backoff {
+			if own {
+				delete(s.until, cat)
+			}
 		}
+		clear(s.backoff)
 	}
 	s.mu.Unlock()
-	if len(owed) == 0 {
-		s.sendReport(ctx)
-		return true
+	if stopped {
+		return false
 	}
 	ok := true
 	for _, l := range s.lanes {
-		if !s.drain(ctx, l, owed) {
+		if !s.drain(ctx, l, cut) {
 			ok = false
 		}
 	}
@@ -177,6 +226,9 @@ func (s *sender) flush(ctx context.Context) bool {
 }
 
 func (s *sender) held(cats []string) bool {
+	if len(s.until) == 0 {
+		return false
+	}
 	for _, cat := range cats {
 		if time.Now().Before(s.until[cat]) {
 			return true
@@ -193,8 +245,9 @@ const (
 	wait
 )
 
-func (s *sender) drain(ctx context.Context, l *lane, owed map[*entry]bool) bool {
-	limit, failed := l.max, false
+// drain sends a lane's records up to the one numbered cut, oldest first.
+func (s *sender) drain(ctx context.Context, l *lane, cut uint64) bool {
+	limit, failed := l.limit, false
 	for ctx.Err() == nil {
 		s.mu.Lock()
 		if s.stopped || s.held(l.cats) {
@@ -204,10 +257,14 @@ func (s *sender) drain(ctx context.Context, l *lane, owed map[*entry]bool) bool 
 		var chunk []*entry
 		size := 0
 		for _, e := range l.items {
-			if owed[e] && len(chunk) < limit && (len(chunk) == 0 || size+len(e.body) < maxBody-4096) {
-				chunk = append(chunk, e)
-				size += len(e.body)
+			if e.seq > cut || len(chunk) == limit || len(chunk) > 0 && size+len(e.body) >= maxBody-4096 {
+				break
 			}
+			if chunk == nil {
+				chunk = make([]*entry, 0, min(len(l.items), limit))
+			}
+			chunk = append(chunk, e)
+			size += len(e.body)
 		}
 		s.mu.Unlock()
 		if len(chunk) == 0 {
@@ -225,34 +282,31 @@ func (s *sender) drain(ctx context.Context, l *lane, owed map[*entry]bool) bool 
 			failed = true
 			continue
 		}
-		limit = l.max
+		limit = l.limit
 		if out == split {
 			limit = len(chunk) / 2
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, e := range l.items {
-		if owed[e] {
-			return false
-		}
-	}
-	return !failed
+	return !failed && (len(l.items) == 0 || l.items[0].seq > cut)
 }
 
 func (s *sender) remove(l *lane, chunk []*entry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	gone := map[*entry]bool{}
 	for _, e := range chunk {
-		gone[e] = true
+		e.gone = true
 	}
 	kept := l.items[:0]
 	for _, e := range l.items {
-		if !gone[e] {
+		if e.gone {
+			s.size -= len(e.body)
+		} else {
 			kept = append(kept, e)
 		}
 	}
+	clear(l.items[len(kept):])
 	l.items = kept
 }
 
@@ -266,6 +320,7 @@ func (s *sender) abandon() {
 		}
 		l.items = nil
 	}
+	s.size = 0
 }
 
 func (s *sender) snapshot() map[[2]string]int {
@@ -292,51 +347,56 @@ func (s *sender) commit(taken map[[2]string]int) {
 	s.lastRep = time.Now()
 }
 
+// body builds one request's body in the sender's own buffer, which the next call reuses.
 func (s *sender) body(l *lane, chunk []*entry) ([]byte, map[[2]string]int) {
-	var b bytes.Buffer
-	list := func(entries []*entry) {
+	b := &s.raw
+	if b.Reset(); b.Cap() > 1<<20 {
+		*b = bytes.Buffer{}
+	}
+	list := func(identify bool) {
 		b.WriteByte('[')
-		for i, e := range entries {
-			if i > 0 {
+		first := true
+		for _, e := range chunk {
+			if (e.cat == "identify") != identify {
+				continue
+			}
+			if !first {
 				b.WriteByte(',')
 			}
+			first = false
 			b.Write(e.body)
 		}
 		b.WriteByte(']')
 	}
-	switch l.path {
-	case "/v1/logs", "/v1/traces":
-		kind, records := "Logs", "logRecords"
-		if l.path == "/v1/traces" {
-			kind, records = "Spans", "spans"
-		}
-		res, _ := json.Marshal(otlpAttrs(s.c.resource()))
-		fmt.Fprintf(&b, `{"resource%s":[{"resource":{"attributes":%s},"scope%s":[{"scope":{"name":%q,"version":%q},%q:`, kind, res, kind, lib, Version, records)
-		list(chunk)
+	switch l {
+	case s.logs:
+		fmt.Fprintf(b, `{"resourceLogs":[{"resource":{"attributes":%s},"scopeLogs":[{"scope":{"name":%q,"version":%q},"logRecords":`, s.resource, lib, Version)
+		list(false)
 		b.WriteString("}]}]}")
 		return b.Bytes(), nil
-	}
-	var events, ids []*entry
-	for _, e := range chunk {
-		if e.cat == "identify" {
-			ids = append(ids, e)
-		} else {
-			events = append(events, e)
-		}
-	}
-	if l.path == "/v1/errors" {
+	case s.spans:
+		fmt.Fprintf(b, `{"resourceSpans":[{"resource":{"attributes":%s},"scopeSpans":[{"scope":{"name":%q,"version":%q},"spans":`, s.resource, lib, Version)
+		list(false)
+		b.WriteString("}]}]}")
+		return b.Bytes(), nil
+	case s.errs:
 		b.WriteString(`{"errors":`)
-	} else {
+	default:
 		b.WriteString(`{"batch":`)
 	}
-	list(events)
-	if len(ids) > 0 {
-		b.WriteString(`,"identify":`)
-		list(ids)
+	list(false)
+	for _, e := range chunk {
+		if e.cat == "identify" {
+			b.WriteString(`,"identify":`)
+			list(true)
+			break
+		}
 	}
-	ctx, _ := json.Marshal(map[string]any{"$lib": lib, "$lib_version": Version, "$spec": specVersion, "release": s.c.release, "environment": s.c.environment, "$runtime": "go", "$runtime_version": runtime.Version()})
 	b.WriteString(`,"context":`)
-	b.Write(ctx)
+	b.Write(s.context)
+	b.WriteString(`,"sent_at":"`)
+	b.WriteString(stamp(time.Time{}))
+	b.WriteByte('"')
 	taken := s.snapshot()
 	if taken != nil {
 		var discarded []map[string]any
@@ -358,13 +418,15 @@ func (s *sender) sendReport(ctx context.Context) {
 	if skip {
 		return
 	}
-	body, taken := s.body(s.lanes[1], nil)
-	if status, _, _ := s.post(ctx, "/v1/batch", body); status >= 200 && status < 300 {
+	body, taken := s.body(s.batch, nil)
+	if status, resp, h := s.post(ctx, "/v1/batch", body); decide(s.batch.cats, status, resp, h).action == "drop" && status < 300 {
 		s.commit(taken)
 	}
 }
 
-// post makes one attempt, bounded by RequestTimeoutMs and ctx. Status 0 means no answer.
+// post makes one attempt. RequestTimeoutMs is its one deadline: compressing, resolving the name, connecting,
+// the upload and the whole answer. Status 0 means no answer. A reused connection that dies before any
+// answer is replaced and the request sent once more, by the transport, inside the same deadline.
 func (s *sender) post(ctx context.Context, path string, body []byte) (status int, resp map[string]any, h http.Header) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -374,13 +436,20 @@ func (s *sender) post(ctx context.Context, path string, body []byte) (status int
 	}()
 	ctx, cancel := context.WithTimeout(context.WithValue(ctx, internalKey{}, true), s.c.timeout)
 	defer cancel()
-	header := http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + s.c.key}, "User-Agent": {userAgent}}
+	// An Idempotency-Key with no value is not sent; it tells net/http the POST is safe to send again.
+	header := http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + s.c.key}, "User-Agent": {userAgent}, "Idempotency-Key": {}}
 	if len(body) > 1024 && !s.plain {
-		var z bytes.Buffer
-		w := gzip.NewWriter(&z)
-		w.Write(body)
-		w.Close()
-		body = z.Bytes()
+		if s.packed.Reset(); s.packed.Cap() > 1<<20 {
+			s.packed = bytes.Buffer{}
+		}
+		if s.zip == nil {
+			s.zip = gzip.NewWriter(&s.packed)
+		} else {
+			s.zip.Reset(&s.packed)
+		}
+		s.zip.Write(body)
+		s.zip.Close()
+		body = s.packed.Bytes()
 		header.Set("Content-Encoding", "gzip")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.c.host+path, bytes.NewReader(body))
@@ -397,10 +466,13 @@ func (s *sender) post(ctx context.Context, path string, body []byte) (status int
 	defer discard(res)
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<16))
 	if err != nil {
+		s.c.debug("the answer never finished: " + err.Error())
 		return 0, nil, nil
 	}
 	_ = json.Unmarshal(raw, &resp)
-	s.c.debug(fmt.Sprintf("%s answered %d", path, res.StatusCode))
+	if s.c.o.Debug {
+		s.c.debug(fmt.Sprintf("%s answered %d", path, res.StatusCode))
+	}
 	return res.StatusCode, resp, res.Header
 }
 
@@ -428,9 +500,13 @@ type decision struct {
 	action  string // drop, degrade, shutdown, split, hold, retry
 	code    string
 	wait    float64 // seconds; 0 means the local schedule
+	network bool    // a retry that is not the server's doing: wait five minutes and spend none of the retry budget
 	cats    []string
 	billing bool
 }
+
+// longest is the longest wait a header may ask for; only a monthly cap holds longer.
+const longest, longestCap = 3600, 21600
 
 // decide maps one answer to what to do with the request that got it (fixtures/responses.json).
 func decide(cats []string, status int, resp map[string]any, h http.Header) decision {
@@ -439,7 +515,11 @@ func decide(cats []string, status int, resp map[string]any, h http.Header) decis
 		code, _ = resp["message"].(string)
 	}
 	d := decision{code: code, cats: cats}
+	_, enveloped := resp["error"]
 	switch {
+	case strings.HasPrefix(strings.ToLower(strings.TrimSpace(h.Get("Content-Type"))), "text/html"), (status == 401 || status == 403) && !enveloped:
+		// Ingest never answers HTML, and refuses a key only in its own JSON: this is a portal or a proxy.
+		d.action, d.network = "retry", true
 	case status >= 200 && status < 300:
 		d.action = "drop"
 	case status >= 300 && status < 400 || status == 401 || status == 403:
@@ -449,10 +529,10 @@ func decide(cats []string, status int, resp map[string]any, h http.Header) decis
 	case status == 413:
 		d.action = "split"
 	case status == 429:
-		d.action, d.wait = "hold", retryAfter(h)
+		d.action, d.wait = "hold", min(retryAfter(h), longest)
 		if n, names, ok := strings.Cut(h.Get("X-RateLimit-Categories"), ":"); ok {
 			if secs, _ := strconv.ParseFloat(strings.TrimSpace(n), 64); secs > 0 {
-				d.wait = secs
+				d.wait = min(secs, longest)
 			}
 			var narrowed []string
 			for _, cat := range cats {
@@ -466,13 +546,15 @@ func decide(cats []string, status int, resp map[string]any, h http.Header) decis
 				d.cats = narrowed
 			}
 		}
-		if d.billing = strings.Contains(code, "monthly") && strings.Contains(code, "cap_exceeded"); d.billing && (d.wait <= 0 || d.wait > 21600) {
-			d.wait = 21600
+		if d.billing = strings.Contains(code, "monthly") && strings.Contains(code, "cap_exceeded"); d.billing {
+			if d.wait = retryAfter(h); d.wait <= 0 || d.wait > longestCap {
+				d.wait = longestCap
+			}
 		}
-	case status >= 400 && status < 500:
+	case status >= 400 && status < 500 && status != 408:
 		d.action = "drop"
 	default:
-		d.action, d.wait = "retry", retryAfter(h)
+		d.action, d.wait = "retry", min(retryAfter(h), longest)
 		if status == 503 && d.wait == 0 {
 			d.wait = 10
 		}
@@ -498,10 +580,12 @@ func (s *sender) send(ctx context.Context, l *lane, chunk []*entry) (out outcome
 				return answered, true
 			}
 			s.commit(taken)
+			l.limit = l.max
 			s.mu.Lock()
 			for _, cat := range l.cats {
 				delete(s.until, cat)
 				delete(s.strikes, cat)
+				delete(s.backoff, cat)
 			}
 			s.mu.Unlock()
 			return answered, s.rejected(l, chunk, resp) > 0
@@ -532,6 +616,9 @@ func (s *sender) send(ctx context.Context, l *lane, chunk []*entry) (out outcome
 			first := d.billing && !s.billed
 			s.billed = s.billed || d.billing
 			s.hold(d.cats, d.wait, false)
+			for _, cat := range d.cats {
+				delete(s.backoff, cat)
+			}
 			s.mu.Unlock()
 			s.c.debug(fmt.Sprintf("%s answered %d; %v held", l.path, status, d.cats))
 			if first {
@@ -539,7 +626,20 @@ func (s *sender) send(ctx context.Context, l *lane, chunk []*entry) (out outcome
 			}
 			return wait, false
 		}
-		if d.wait == 0 && attempt < 2 && room(ctx, time.Second) {
+		if d.network {
+			s.mu.Lock()
+			for _, cat := range l.cats {
+				s.until[cat] = time.Now().Add(5 * time.Minute)
+				delete(s.backoff, cat)
+			}
+			s.mu.Unlock()
+			s.c.warn("not-ingest:"+l.path, fmt.Sprintf("%s was answered by something that is not Tasalio (%d): a proxy or a sign-in page. The records are kept and sent again in five minutes", l.path, status))
+			return wait, false
+		}
+		if status == 0 {
+			l.limit = max(1, l.limit/2)
+		}
+		if d.wait == 0 && status != 408 && attempt < 2 && room(ctx, time.Second) {
 			pause := time.NewTimer(time.Duration(100<<attempt+rand.IntN(100)) * time.Millisecond)
 			select {
 			case <-pause.C:
@@ -561,7 +661,15 @@ func (s *sender) send(ctx context.Context, l *lane, chunk []*entry) (out outcome
 			return answered, true
 		}
 		s.mu.Lock()
-		s.hold(l.cats, d.wait, true)
+		if status == 408 {
+			// A proxy's 408 waits like ingest's 503, which asks for ten seconds.
+			s.hold(l.cats, 10, true)
+		} else {
+			s.hold(l.cats, d.wait, true)
+		}
+		for _, cat := range l.cats {
+			s.backoff[cat] = d.wait == 0
+		}
 		s.mu.Unlock()
 		s.c.debug(fmt.Sprintf("%s failed (%d); %d record(s) kept for a later retry", l.path, status, len(chunk)))
 		return wait, false
@@ -610,7 +718,7 @@ func (s *sender) hold(cats []string, secs float64, floor bool) {
 		s.strikes[cat]++
 		sched := min(3*time.Second<<min(s.strikes[cat]-1, 10), 30*time.Minute)
 		sched = sched/2 + time.Duration(rand.Int64N(int64(sched)))
-		server := time.Duration(min(secs, 21600) * float64(time.Second))
+		server := time.Duration(min(secs, longestCap) * float64(time.Second))
 		d := sched
 		if server > 0 && !floor {
 			d = server
@@ -726,136 +834,4 @@ func older(have, want string) bool {
 		}
 	}
 	return false
-}
-
-// CheckIn pings a heartbeat: status is "start", "ok", "fail" or an exit code "0" to "255".
-// runID pairs a start with its finish. The ping is queued, so it never holds up the job;
-// Flush and Close send it.
-func (c *Client) CheckIn(ctx context.Context, token, status, runID string) {
-	if c.now() == nil {
-		return
-	}
-	defer c.guard("CheckIn")
-	c.ping(token, status, runID, "")
-}
-
-// WithHeartbeat sends start, runs fn, then ok, or fail with the error's message. It returns fn's error.
-func (c *Client) WithHeartbeat(ctx context.Context, token string, fn func(context.Context) error) (err error) {
-	if fn == nil {
-		c.warn("heartbeat-fn", "WithHeartbeat was given no function")
-		return nil
-	}
-	run := uuid()
-	live := c.now() != nil
-	ping := func(status, body string) {
-		if live {
-			defer c.guard("WithHeartbeat")
-			c.ping(token, status, run, body)
-		}
-	}
-	ping("start", "")
-	defer func() {
-		if p := recover(); p != nil {
-			ping("fail", fmt.Sprint(p))
-			if live {
-				c.Flush(c.shutdown)
-			}
-			panic(p)
-		}
-		if err != nil {
-			ping("fail", err.Error())
-		} else {
-			ping("ok", "")
-		}
-	}()
-	return fn(ctxOr(ctx))
-}
-
-type checkIn struct{ path, body string }
-
-func (c *Client) ping(token, status, run, body string) {
-	token = strings.TrimSpace(token)
-	if token == "" || strings.ContainsAny(token, "/?#") {
-		c.warn("heartbeat-token", "a heartbeat needs the monitor's token")
-		return
-	}
-	path := "/v1/check-ins/" + url.PathEscape(token)
-	switch status {
-	case "", "ok":
-	case "start", "fail":
-		path += "/" + status
-	default:
-		if n, err := strconv.Atoi(status); err != nil || n < 0 || n > 255 {
-			c.warn("heartbeat-status", "a heartbeat status is start, ok, fail or an exit code from 0 to 255")
-			return
-		}
-		path += "/" + status
-	}
-	if run != "" {
-		path += "?rid=" + url.QueryEscape(run)
-	}
-	c.mu.Lock()
-	if c.pinging++; c.pinging == 1 {
-		c.pinged = make(chan struct{})
-	}
-	c.mu.Unlock()
-	select {
-	case c.checkIns <- checkIn{path, clip(body, 10000)}:
-	default:
-		c.pingDone()
-		c.warn("heartbeat-full", "dropped a heartbeat ping: 100 are already waiting to be sent")
-	}
-}
-
-func (c *Client) pingDone() {
-	c.mu.Lock()
-	if c.pinging--; c.pinging == 0 {
-		close(c.pinged)
-	}
-	c.mu.Unlock()
-}
-
-// pings sends queued heartbeat pings one at a time, in order, until Close.
-func (c *Client) pings() {
-	for {
-		select {
-		case <-c.closed:
-			return
-		case p := <-c.checkIns:
-			c.sendCheckIn(p)
-			c.pingDone()
-		}
-	}
-}
-
-// pingsSent is closed once no ping is waiting.
-func (c *Client) pingsSent() <-chan struct{} {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.pinging == 0 {
-		return closedChan
-	}
-	return c.pinged
-}
-
-var closedChan = func() chan struct{} { ch := make(chan struct{}); close(ch); return ch }()
-
-func (c *Client) sendCheckIn(p checkIn) {
-	defer c.guard("heartbeat")
-	ctx, cancel := context.WithTimeout(context.WithValue(c.live, internalKey{}, true), c.timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.host+p.path, strings.NewReader(p.body))
-	if err != nil {
-		return
-	}
-	req.Header = http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "User-Agent": {userAgent}}
-	res, err := c.rt.RoundTrip(req)
-	if err != nil {
-		c.warn("heartbeat", "a heartbeat ping failed: "+err.Error())
-		return
-	}
-	discard(res)
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		c.warn("heartbeat:"+strconv.Itoa(res.StatusCode), fmt.Sprintf("a heartbeat ping was answered %d", res.StatusCode))
-	}
 }

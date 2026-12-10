@@ -9,16 +9,22 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+	"unicode/utf8"
 )
 
 // The fixture runner: every case of spec/fixtures for our capabilities, against the public API,
@@ -29,12 +35,14 @@ type scripted struct {
 	Status   int               `json:"status"`
 	Body     any               `json:"body"`
 	Headers  map[string]string `json:"headers"`
+	DelayMs  int               `json:"delayMs"`
 }
 
 type wire struct {
 	client, path string
 	query        map[string]string
 	header       http.Header
+	raw          string
 	body         any
 }
 
@@ -47,9 +55,13 @@ type mock struct {
 	config    any
 	cfgStatus int
 	hang      bool
+	chatty    bool
 }
 
 func (m *mock) RoundTrip(req *http.Request) (*http.Response, error) {
+	if m.chatty {
+		slog.Default().Log(req.Context(), slog.LevelDebug, "http: "+req.Method+" "+req.URL.Path)
+	}
 	if m.hang {
 		<-req.Context().Done()
 		return nil, req.Context().Err()
@@ -83,10 +95,18 @@ func (m *mock) RoundTrip(req *http.Request) (*http.Response, error) {
 	for k := range req.URL.Query() {
 		q[k] = req.URL.Query().Get(k)
 	}
-	*m.sent = append(*m.sent, wire{client: m.client, path: path, query: q, header: req.Header.Clone(), body: body})
+	*m.sent = append(*m.sent, wire{client: m.client, path: path, query: q, header: req.Header.Clone(), raw: string(raw), body: body})
 	for i, r := range *m.script {
 		if r.Endpoint == "" || r.Endpoint == path {
 			*m.script = append((*m.script)[:i:i], (*m.script)[i+1:]...)
+			if r.DelayMs > 0 {
+				m.mu.Unlock()
+				select {
+				case <-time.After(time.Duration(r.DelayMs) * time.Millisecond):
+				case <-req.Context().Done():
+				}
+				m.mu.Lock()
+			}
 			if r.Status == 0 {
 				return nil, errors.New("network failure")
 			}
@@ -94,7 +114,7 @@ func (m *mock) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	switch {
-	case strings.HasPrefix(path, "/v1/check-ins/"):
+	case strings.HasPrefix(path, "/v1/check-ins"):
 		return reply(200, map[string]any{"ok": true}, nil), nil
 	case path == "/v1/logs" || path == "/v1/traces":
 		return reply(200, map[string]any{}, nil), nil
@@ -144,15 +164,16 @@ func levelOf(name string) slog.Level {
 }
 
 type step struct {
-	Do       string   `json:"do"`
-	Args     []any    `json:"args"`
-	Client   string   `json:"client"`
-	Steps    []step   `json:"steps"`
-	Branches [][]step `json:"branches"`
-	Returns  any      `json:"returns"`
-	Throws   *string  `json:"throws"`
-	Await    *bool    `json:"await"`
-	WithinMs int      `json:"withinMs"`
+	Do         string   `json:"do"`
+	Args       []any    `json:"args"`
+	Client     string   `json:"client"`
+	Capability string   `json:"capability"`
+	Steps      []step   `json:"steps"`
+	Branches   [][]step `json:"branches"`
+	Returns    any      `json:"returns"`
+	Throws     *string  `json:"throws"`
+	Await      *bool    `json:"await"`
+	WithinMs   int      `json:"withinMs"`
 }
 
 type scenario struct {
@@ -171,6 +192,7 @@ type scenario struct {
 
 type run struct {
 	t       *testing.T
+	file    string
 	clients map[string]*Client
 	first   string
 	sent    []wire
@@ -178,6 +200,37 @@ type run struct {
 	logs    *levels
 	closes  map[string]chan bool
 	hostile bool
+	beat    *Heartbeat
+	exit    int
+	// child is the address the parent test listens on, in the process that plays a signal or a crash.
+	child string
+}
+
+var sideEffects atomic.Int64
+
+// SideEffect counts every call into it: reading it as data must make none.
+type SideEffect struct{ Secret string }
+
+func (SideEffect) String() string { sideEffects.Add(1); return "side effect" }
+func (SideEffect) Error() string  { sideEffects.Add(1); return "side effect" }
+func (SideEffect) MarshalJSON() ([]byte, error) {
+	sideEffects.Add(1)
+	return []byte(`"side effect"`), nil
+}
+
+type hugeStack struct{}
+
+func (hugeStack) Error() string         { return strings.Repeat("x", 10<<20) }
+func (hugeStack) StackTrace() []uintptr { return make([]uintptr, 1<<20) }
+
+// dies is true for a scenario that ends the process, which only a process of its own can play.
+func dies(steps []step) bool {
+	for _, s := range steps {
+		if s.Do == "signal" || s.Do == "crash" || dies(s.Steps) {
+			return true
+		}
+	}
+	return false
 }
 
 var capabilities = map[string]bool{"common": true, "server": true, "otlp": true, "heartbeats": true, "config": true}
@@ -206,9 +259,11 @@ func load(t *testing.T, file string) []scenario {
 	return append(f.Scenarios, f.Cases...)
 }
 
+var fixtureFiles = []string{"scenarios.json", "redaction.json", "otlp.json", "heartbeats.json", "config.json", "hostile.json"}
+
 func TestFixtures(t *testing.T) {
 	skip := skipped(t)
-	for _, file := range []string{"scenarios.json", "otlp.json", "heartbeats.json", "config.json", "hostile.json"} {
+	for _, file := range fixtureFiles {
 		for _, sc := range load(t, file) {
 			t.Run(file+"/"+sc.Name, func(t *testing.T) {
 				if reason, ok := skip[sc.Name]; ok {
@@ -217,26 +272,97 @@ func TestFixtures(t *testing.T) {
 				if !capabilities[sc.Capability] {
 					t.Skip("capability " + sc.Capability)
 				}
-				r := &run{t: t, clients: map[string]*Client{}, logs: &levels{count: map[slog.Level]int{}}, closes: map[string]chan bool{}, hostile: file == "hostile.json"}
-				r.start(sc)
-				// The steps run as one unit of work, as a request handler or a job would.
-				ctx := context.Background()
-				for _, c := range r.clients {
-					ctx = c.EnterScope(ctx)
+				if dies(sc.Steps) && !canSignal && strings.Contains(sc.Name, "SIG") {
+					t.Skip("this platform has no SIGTERM to send a process")
 				}
-				r.steps(ctx, sc.Steps)
-				for _, c := range r.clients {
-					if !c.inert {
-						<-c.pingsSent()
+				for k, v := range anyMap(anyMap(sc.Options)["$env"]) {
+					t.Setenv(k, str(v))
+				}
+				play := func(t *testing.T) {
+					r := &run{t: t, file: file, clients: map[string]*Client{}, logs: &levels{count: map[slog.Level]int{}}, closes: map[string]chan bool{}, hostile: file == "hostile.json"}
+					if dies(sc.Steps) {
+						r.inChild(file, sc)
+					} else {
+						r.play(sc)
 					}
+					r.check(sc.Expect)
 				}
-				r.check(sc.Expect)
-				for _, c := range r.clients {
-					c.Close(0)
+				if file == "heartbeats.json" {
+					// Retry waits and startHeartbeat's timer run on a clock the runner moves.
+					synctest.Test(t, play)
+				} else {
+					play(t)
 				}
 			})
 		}
 	}
+}
+
+func (r *run) play(sc scenario) {
+	sideEffects.Store(0)
+	before := slog.Default()
+	defer slog.SetDefault(before)
+	r.start(sc)
+	// The steps run as one unit of work, as a request handler or a job would.
+	ctx := context.Background()
+	for _, c := range r.clients {
+		ctx = c.EnterScope(ctx)
+	}
+	r.steps(ctx, sc.Steps)
+	for _, c := range r.clients {
+		if !c.inert {
+			<-c.pingsSent()
+		}
+	}
+	for _, c := range r.clients {
+		c.Close(0)
+	}
+}
+
+// TestFixtureChild is the process a scenario ends: the parent test starts it, listens for what it sends and reads how it died.
+func TestFixtureChild(t *testing.T) {
+	file, name := os.Getenv("TASALIO_FIXTURE_FILE"), os.Getenv("TASALIO_FIXTURE_NAME")
+	if name == "" {
+		return
+	}
+	for _, sc := range load(t, file) {
+		if sc.Name == name {
+			r := &run{t: t, file: file, clients: map[string]*Client{}, logs: &levels{count: map[slog.Level]int{}}, closes: map[string]chan bool{}, child: os.Getenv("TASALIO_FIXTURE_HOST")}
+			r.play(sc)
+		}
+	}
+}
+
+// inChild plays a scenario in a process of its own and takes what that process sent as the scenario's requests.
+func (r *run) inChild(file string, sc scenario) {
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body io.Reader = req.Body
+		if req.Header.Get("Content-Encoding") == "gzip" {
+			body, _ = gzip.NewReader(req.Body)
+		}
+		raw, _ := io.ReadAll(body)
+		var parsed any
+		_ = json.Unmarshal(raw, &parsed)
+		if req.URL.Path != "/v1/config" {
+			mu.Lock()
+			r.sent = append(r.sent, wire{client: "default", path: req.URL.Path, header: req.Header.Clone(), raw: string(raw), body: parsed})
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(202)
+		io.WriteString(w, `{"received":1,"rejected":0,"errors":[]}`)
+	}))
+	defer srv.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFixtureChild$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "TASALIO_FIXTURE_FILE="+file, "TASALIO_FIXTURE_NAME="+sc.Name, "TASALIO_FIXTURE_HOST="+srv.URL)
+	out, err := cmd.CombinedOutput()
+	if r.exit = exitCode(err); r.exit == 0 {
+		r.t.Errorf("the process outlived a scenario that ends it:\n%s", out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	r.sent = slices.Clone(r.sent)
 }
 
 func (r *run) start(sc scenario) {
@@ -246,15 +372,24 @@ func (r *run) start(sc scenario) {
 	}
 	r.first = names[0]
 	script := append([]scripted(nil), sc.Respond...)
-	opts, _ := r.value(sc.Options).(map[string]any)
+	raw := anyMap(sc.Options)
 	for _, name := range names {
 		m := &mock{client: name, script: &script, sent: &r.sent, host: &r.host, config: sc.Config, cfgStatus: sc.ConfigStatus}
 		if m.config == nil {
 			m.config = map[string]any{}
 		}
 		logger := slog.New(r.logs)
-		o := Options{Key: "tsl_sk_test_" + name, Host: "https://ingest.test", Transport: m, Logger: logger, FlushIntervalMs: 600000, Service: "fixtures"}
+		o := Options{Key: "tsl_sk_test_" + name, Host: "https://ingest.test", Transport: m, Logger: logger, FlushIntervalMs: 600000, Service: "fixtures", HandleSignals: Ptr(false)}
+		if r.child != "" {
+			// Only the flush the ending makes sends, so what arrived says what that flush did.
+			o.Host, o.Transport, o.HandleSignals, o.FlushAt = r.child, nil, nil, 1<<30
+		}
+		if k, ok := raw["key"]; ok {
+			o.Key, _ = k.(string)
+		}
+		opts, _ := r.value(sc.Options, o.Key).(map[string]any)
 		var initial map[string]any
+		hooked := false
 		for k, v := range opts {
 			switch k {
 			case "release":
@@ -269,8 +404,12 @@ func (r *run) start(sc scenario) {
 			case "traces":
 				b, _ := v.(bool)
 				o.Traces = &b
-			case "key":
-				o.Key, _ = v.(string)
+			case "heartbeats":
+				b, _ := v.(bool)
+				o.Heartbeats = &b
+			case "redactEnvValues":
+				b, _ := v.(bool)
+				o.RedactEnvValues = &b
 			case "tracesSampleRate", "eventSampleRate":
 				f, _ := v.(float64)
 				if k == "tracesSampleRate" {
@@ -279,9 +418,18 @@ func (r *run) start(sc scenario) {
 					o.EventSampleRate = &f
 				}
 			case "shutdownTimeoutMs", "shutdownTimeout":
-				f, _ := v.(float64)
-				o.ShutdownTimeoutMs = int(f)
-			case "tracePropagationTargets", "ignoreErrors", "redactedKeys", "propagateIdentity", "denyUrls":
+				o.ShutdownTimeoutMs = int(anyFloat(v))
+			case "maxQueueSize":
+				o.MaxQueueSize = int(anyFloat(v))
+			case "maxLogsPerSecond":
+				o.MaxLogsPerSecond = Ptr(int(anyFloat(v)))
+			case "logLevel":
+				if v == "off" {
+					o.LogLevel = LevelOff
+				} else {
+					o.LogLevel = levelOf(str(v))
+				}
+			case "tracePropagationTargets", "ignoreErrors", "redactedKeys", "redactValues", "requestHeaders", "propagateIdentity", "denyUrls":
 				var list []string
 				for _, x := range anyList(v) {
 					list = append(list, str(x))
@@ -293,6 +441,10 @@ func (r *run) start(sc scenario) {
 					o.IgnoreErrors = list
 				case "redactedKeys":
 					o.RedactedKeys = list
+				case "redactValues":
+					o.RedactValues = list
+				case "requestHeaders":
+					o.RequestHeaders = list
 				}
 			case "initialScope":
 				initial, _ = v.(map[string]any)
@@ -313,19 +465,47 @@ func (r *run) start(sc scenario) {
 				case "allThrow":
 					boom := func(map[string]any) map[string]any { panic("hook throws") }
 					o.BeforeSend, o.BeforeTrack, o.BeforeBreadcrumb, o.BeforeSendLog, o.BeforeSendSpan = boom, boom, boom, boom, boom
+				case "addSecret":
+					const secret = "paid with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+					o.BeforeTrack = func(m map[string]any) map[string]any {
+						m["payload"].(map[string]any)["note"] = secret
+						return m
+					}
+					o.BeforeSend = func(m map[string]any) map[string]any {
+						m["exceptions"].([]map[string]any)[0]["value"] = secret
+						return m
+					}
+				case "reentrant":
+					again := func(m map[string]any) map[string]any {
+						c := r.clients[name]
+						c.Track(context.Background(), "from_hook", nil)
+						c.CaptureMessage(context.Background(), "from hook")
+						c.Flush(0)
+						return m
+					}
+					o.BeforeSend, o.BeforeTrack = again, again
 				}
 			case "logger":
 				r.logs.panic = v == "throws"
+				hooked = v == "hooked"
 			case "transport":
 				if v == "throws" {
 					o.Transport = throwing{}
 				}
 			case "$runtime":
-				m.hang = v == "unreachableHost"
+				m.hang = v == "unreachableHost" || v == "unresolvableHost"
+				m.chatty = v == "chattyHttp"
 			}
 		}
+		if hooked {
+			o.Logger = nil
+		}
 		c := New(o)
-		if c.configLoaded != nil && !c.inert && !m.hang {
+		if hooked {
+			// The app's logger is the SDK's own handler, so the SDK's messages and its HTTP client's reach it too.
+			slog.SetDefault(c.Logger())
+		}
+		if c.configLoaded != nil && !c.inert && !m.hang && r.child == "" {
 			<-c.configLoaded
 		}
 		if id := str(initial["userId"]); id != "" {
@@ -346,17 +526,24 @@ func (r *run) client(s step) *Client {
 	return r.clients[r.first]
 }
 
-// value renders error(…), hostile(…), props(N) and the rest of the fixture vocabulary into Go values.
-func (r *run) value(v any) any {
+var (
+	errorArg   = regexp.MustCompile(`^error\((.*)\)$`)
+	hostileArg = regexp.MustCompile(`^hostile\((.*)\)$`)
+	propsArg   = regexp.MustCompile(`^props\((\d+)\)$`)
+	repeatArg  = regexp.MustCompile(`repeat\(([^,()]*),(\d+)\)`)
+)
+
+// value renders error(…), hostile(…), props(N), repeat(s,n) and $key into Go values.
+func (r *run) value(v any, key string) any {
 	switch x := v.(type) {
 	case string:
-		if m := regexp.MustCompile(`^error\((.*)\)$`).FindStringSubmatch(x); m != nil {
+		if m := errorArg.FindStringSubmatch(x); m != nil {
 			return errors.New(m[1])
 		}
-		if m := regexp.MustCompile(`^hostile\((.*)\)$`).FindStringSubmatch(x); m != nil {
+		if m := hostileArg.FindStringSubmatch(x); m != nil {
 			return hostile(m[1])
 		}
-		if m := regexp.MustCompile(`^props\((\d+)\)$`).FindStringSubmatch(x); m != nil {
+		if m := propsArg.FindStringSubmatch(x); m != nil {
 			n, _ := strconv.Atoi(m[1])
 			out := map[string]any{}
 			for i := 0; i < n; i++ {
@@ -364,17 +551,22 @@ func (r *run) value(v any) any {
 			}
 			return out
 		}
-		return x
+		x = repeatArg.ReplaceAllStringFunc(x, func(m string) string {
+			parts := repeatArg.FindStringSubmatch(m)
+			n, _ := strconv.Atoi(parts[2])
+			return strings.Repeat(parts[1], n)
+		})
+		return strings.ReplaceAll(x, "$key", key)
 	case map[string]any:
 		out := map[string]any{}
 		for k, e := range x {
-			out[k] = r.value(e)
+			out[k] = r.value(e, key)
 		}
 		return out
 	case []any:
 		out := []any{}
 		for _, e := range x {
-			out = append(out, r.value(e))
+			out = append(out, r.value(e, key))
 		}
 		return out
 	}
@@ -410,6 +602,12 @@ func hostile(kind string) any {
 		return v
 	case "huge":
 		return strings.Repeat("x", 5<<20)
+	case "side_effect":
+		return SideEffect{Secret: "side effect"}
+	case "huge_stack":
+		return hugeStack{}
+	case "huge_sql":
+		return "SELECT " + strings.Repeat("a, ", 1<<18) + "a FROM t"
 	case "bad_text":
 		return "bad \xff\xfe text"
 	case "integer":
@@ -455,7 +653,13 @@ func call(v any) Call {
 	m := anyMap(v)
 	h, _ := m["handled"].(bool)
 	_, has := m["handled"]
-	c := Call{UserID: str(m["userId"]), DeviceID: str(m["deviceId"]), Unhandled: has && !h, Context: anyMap(m["context"])}
+	c := Call{UserID: str(m["userId"]), DeviceID: str(m["deviceId"]), EventID: str(m["eventId"]), Unhandled: has && !h, Context: anyMap(m["context"]), Attributes: anyMap(m["attributes"])}
+	for k, v := range anyMap(m["tags"]) {
+		if c.Tags == nil {
+			c.Tags = map[string]string{}
+		}
+		c.Tags[k] = str(v)
+	}
 	return c
 }
 
@@ -496,9 +700,12 @@ func same(want, got any) bool {
 
 func (r *run) step(ctx context.Context, s step) (out any, next context.Context, err error) {
 	c := r.client(s)
+	if s.Capability != "" && !capabilities[s.Capability] {
+		return nil, nil, nil
+	}
 	args := make([]any, len(s.Args))
 	for i, a := range s.Args {
-		args[i] = r.value(a)
+		args[i] = r.value(a, c.key)
 	}
 	nested := func(ctx context.Context) error {
 		v, err := r.steps(ctx, s.Steps)
@@ -636,9 +843,18 @@ func (r *run) step(ctx context.Context, s step) (out any, next context.Context, 
 			attrs = append(attrs, k, v)
 		}
 		level := levelOf(strings.TrimPrefix(s.Do, "logger."))
+		// slog takes a message and attributes: a map in place of the message is its attributes, an error the "error" attribute.
+		switch first := arg(args, 0).(type) {
+		case map[string]any:
+			for k, v := range first {
+				attrs = append(attrs, k, v)
+			}
+		case error:
+			attrs = append(attrs, "error", first)
+		}
 		c.Logger().Log(ctx, level, str(arg(args, 0)), attrs...)
 	case "startSpan":
-		err = c.StartSpan(ctx, str(arg(args, 0)), nested)
+		err = c.StartSpan(ctx, str(arg(args, 0)), nested, call(arg(args, 1)))
 		return out, nil, err
 	case "repeat":
 		for i := 0; i < int(anyFloat(arg(args, 0))); i++ {
@@ -651,10 +867,25 @@ func (r *run) step(ctx context.Context, s step) (out any, next context.Context, 
 			res.Body.Close()
 		}
 	case "withHeartbeat":
-		err = c.WithHeartbeat(ctx, str(arg(args, 0)), nested)
+		err = c.WithHeartbeat(ctx, str(arg(args, 0)), nested, checkInOptions(arg(args, 1)))
 		return out, nil, err
 	case "checkIn":
-		c.CheckIn(ctx, str(arg(args, 0)), str(arg(args, 1)), "")
+		c.CheckIn(ctx, str(arg(args, 0)), str(arg(args, 1)), checkInOptions(arg(args, 2)))
+	case "startHeartbeat":
+		r.beat = c.StartHeartbeat(str(arg(args, 0)), checkInOptions(arg(args, 1)))
+		synctest.Wait()
+	case "heartbeat.tick":
+		r.beat.Tick()
+	case "heartbeat.stop":
+		r.beat.Stop()
+	case "advance":
+		time.Sleep(time.Duration(anyFloat(arg(args, 0))) * time.Millisecond)
+		synctest.Wait()
+	case "signal":
+		signalSelf(r.t, str(arg(args, 0)))
+	case "crash":
+		defer c.Recover(ctx)
+		panic(errors.New(str(arg(args, 0))))
 	default:
 		if !r.hostile {
 			r.t.Fatalf("unknown step %q", s.Do)
@@ -663,33 +894,52 @@ func (r *run) step(ctx context.Context, s step) (out any, next context.Context, 
 	return nil, nil, nil
 }
 
+func checkInOptions(v any) CheckInOptions {
+	m := anyMap(v)
+	o := CheckInOptions{RunID: str(m["runId"]), Output: str(m["output"]), Interval: time.Duration(anyFloat(m["intervalMs"])) * time.Millisecond}
+	if mon := anyMap(m["monitor"]); mon != nil {
+		o.Monitor = &Monitor{Name: str(mon["name"]), Schedule: str(mon["schedule"]), Timezone: str(mon["timezone"]),
+			IntervalSeconds: int(anyFloat(mon["interval_seconds"])), Grace: int(anyFloat(mon["grace"]))}
+	}
+	return o
+}
+
 func anyFloat(v any) float64 {
 	f, _ := v.(float64)
 	return f
 }
 
-// items are the records on the wire for one endpoint, flattened as the fixtures describe them.
+// items are the records on the wire for one endpoint, flattened as the fixtures describe them. "$at" is where in
+// the order of sending each one was.
 func (r *run) items(client, endpoint, kind string) []map[string]any {
 	var out []map[string]any
-	for _, w := range r.sent {
-		if client != "" && w.client != client || w.path != endpoint && !(kind == "checkIn" && strings.HasPrefix(w.path, "/v1/check-ins/")) {
+	for at, w := range r.sent {
+		token := strings.HasPrefix(w.path, "/v1/check-ins/")
+		if client != "" && w.client != client || kind == "ping" != token || kind == "checkIn" != (w.path == "/v1/check-ins") || endpoint != "" && w.path != endpoint {
 			continue
 		}
 		body := anyMap(w.body)
+		from := len(out)
 		switch {
-		case kind == "checkIn":
+		case kind == "ping":
 			parts := strings.Split(strings.TrimPrefix(w.path, "/v1/check-ins/"), "/")
 			signal := ""
 			if len(parts) > 1 {
 				signal = parts[1]
 			}
-			out = append(out, map[string]any{"token": parts[0], "signal": signal, "rid": w.query["rid"], "body": fmt.Sprint(w.body)})
-		case endpoint == "/v1/logs" || endpoint == "/v1/traces":
+			var auth any
+			if h := w.header.Get("Authorization"); h != "" {
+				auth = h
+			}
+			out = append(out, map[string]any{"token": parts[0], "signal": signal, "rid": w.query["rid"], "body": w.raw, "authorization": auth})
+		case kind == "checkIn":
+			out = append(out, body)
+		case w.path == "/v1/logs" || w.path == "/v1/traces":
 			for _, rl := range append(anyList(body["resourceLogs"]), anyList(body["resourceSpans"])...) {
 				res := flatAttrs(anyMap(anyMap(rl)["resource"])["attributes"])
 				for _, sl := range append(anyList(anyMap(rl)["scopeLogs"]), anyList(anyMap(rl)["scopeSpans"])...) {
 					for _, rec := range append(anyList(anyMap(sl)["logRecords"]), anyList(anyMap(sl)["spans"])...) {
-						m := anyMap(rec)
+						m := maps.Clone(anyMap(rec))
 						m["attributes"] = flatAttrs(m["attributes"])
 						m["resource"] = res
 						if b := anyMap(m["body"]); b != nil {
@@ -707,6 +957,9 @@ func (r *run) items(client, endpoint, kind string) []map[string]any {
 			for _, i := range append(anyList(body["batch"]), anyList(body["errors"])...) {
 				out = append(out, anyMap(i))
 			}
+		}
+		for i := from; i < len(out); i++ {
+			out[i]["$at"] = float64(at*100000 + i - from)
 		}
 	}
 	return out
@@ -756,7 +1009,7 @@ func match(want, got any, labels map[string]any) bool {
 		}
 		if s, ok := w["pattern"].(string); ok && len(w) == 1 {
 			g, _ := got.(string)
-			return regexp.MustCompile(s).MatchString(g)
+			return regexp.MustCompile(unrolled(s)).MatchString(g)
 		}
 		if s, ok := w["equals"].(string); ok && len(w) == 1 {
 			return got == labels[s]
@@ -791,6 +1044,26 @@ func match(want, got any, labels map[string]any) bool {
 	return fmt.Sprint(want) == fmt.Sprint(got)
 }
 
+var bigRepeat = regexp.MustCompile(`(\\?.)\{(\d{4,})\}`)
+
+// unrolled writes x{n} out for an n past the 1000 Go's regexp takes: x{1000}x{500} for x{1500}.
+func unrolled(pattern string) string {
+	return bigRepeat.ReplaceAllStringFunc(pattern, func(m string) string {
+		parts := bigRepeat.FindStringSubmatch(m)
+		n, _ := strconv.Atoi(parts[2])
+		var b strings.Builder
+		for ; n > 0; n -= min(n, 1000) {
+			fmt.Fprintf(&b, "%s{%d}", parts[1], min(n, 1000))
+		}
+		return b.String()
+	})
+}
+
+// strict is true for RFC 8259 JSON: what encoding/json reads, which takes no NaN, no Infinity and no invalid UTF-8.
+func strict(raw string) bool {
+	return utf8.ValidString(raw) && json.Valid([]byte(raw))
+}
+
 func (r *run) check(expect map[string]any) {
 	t := r.t
 	labels := map[string]any{}
@@ -798,7 +1071,7 @@ func (r *run) check(expect map[string]any) {
 		count := 0
 		for _, w := range r.sent {
 			body := anyMap(w.body)
-			if w.path == path && (len(anyList(body["batch"]))+len(anyList(body["identify"]))+len(anyList(body["errors"])) > 0 || len(r.itemsOf(w)) > 0) {
+			if w.path == path && (path == "/v1/check-ins" || len(anyList(body["batch"]))+len(anyList(body["identify"]))+len(anyList(body["errors"])) > 0 || len(r.itemsOf(w)) > 0) {
 				count++
 			}
 		}
@@ -806,9 +1079,10 @@ func (r *run) check(expect map[string]any) {
 			t.Errorf("%s: %d requests with records, want %v", path, count, n)
 		}
 	}
+	ordered, after := r.file == "heartbeats.json", -1.0
 	find := func(e map[string]any) []map[string]any {
 		kind := "item"
-		for _, k := range []string{"identify", "checkIn"} {
+		for _, k := range []string{"identify", "checkIn", "ping"} {
 			if _, ok := e[k]; ok {
 				kind = k
 			}
@@ -819,7 +1093,7 @@ func (r *run) check(expect map[string]any) {
 			if !match(e[kind], it, labels) {
 				continue
 			}
-			ok := true
+			ok := !ordered || anyFloat(it["$at"]) > after
 			for f, l := range anyMap(e["same"]) {
 				ok = ok && it[f] != nil && it[f] == labels[str(l)]
 			}
@@ -849,6 +1123,44 @@ func (r *run) check(expect map[string]any) {
 		for f, l := range anyMap(e["capture"]) {
 			labels[str(l)] = hits[0][f]
 		}
+		after = anyFloat(hits[0]["$at"])
+	}
+	ordered = false
+	for _, secret := range anyList(expect["neverSent"]) {
+		secret := strings.ReplaceAll(str(secret), "$key", r.key())
+		for _, w := range r.sent {
+			if strings.Contains(w.raw, secret) {
+				t.Errorf("%q was sent to %s: %s", secret, w.path, clip(w.raw, 600))
+			}
+		}
+	}
+	for path, n := range anyMap(expect["itemCount"]) {
+		if got := len(r.items("", path, "item")); got != int(anyFloat(n)) {
+			t.Errorf("%s: %d items sent, want %v", path, got, n)
+		}
+	}
+	if want, ok := expect["first"]; ok {
+		for _, w := range r.sent {
+			if body := anyMap(w.body); len(anyList(body["batch"]))+len(anyList(body["errors"]))+len(r.itemsOf(w)) > 0 {
+				if w.path != want {
+					t.Errorf("the first request with a record went to %s, want %v", w.path, want)
+				}
+				break
+			}
+		}
+	}
+	if want, ok := expect["exitCode"]; ok && r.exit != int(anyFloat(want)) {
+		t.Errorf("the process exited with %d, want %v", r.exit, want)
+	}
+	if want, ok := expect["sideEffects"]; ok && sideEffects.Load() != int64(anyFloat(want)) {
+		t.Errorf("the app's code ran %d times while its value was read, want %v", sideEffects.Load(), want)
+	}
+	if expect["strictJson"] == true {
+		for _, w := range r.sent {
+			if !strict(w.raw) {
+				t.Errorf("%s was sent a body that is not strict JSON: %s", w.path, clip(w.raw, 300))
+			}
+		}
 	}
 	for _, e := range anyList(expect["notSent"]) {
 		if hits := find(anyMap(e)); len(hits) > 0 {
@@ -877,7 +1189,7 @@ func (r *run) check(expect map[string]any) {
 				}
 			}
 		}
-		if sum != anyFloat(e["quantity"]) {
+		if _, exact := e["quantity"]; exact && sum != anyFloat(e["quantity"]) || sum == 0 {
 			t.Errorf("report %v: counted %v\nsent: %s", e, sum, r.dump())
 		}
 	}
@@ -914,6 +1226,13 @@ func (r *run) check(expect map[string]any) {
 			t.Errorf("logged %d lines at %v, want %v", got, l["level"], l["count"])
 		}
 	}
+}
+
+func (r *run) key() string {
+	if c := r.clients[r.first]; c != nil {
+		return c.key
+	}
+	return "tsl_sk_test_default"
 }
 
 func (r *run) itemsOf(w wire) []map[string]any {

@@ -3,6 +3,7 @@ package tasalio
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"reflect"
 	"slices"
 	"strconv"
@@ -99,10 +101,9 @@ func (sp *span) end() {
 	if set := c.now(); !sp.recording || set == nil || !set.traces {
 		return
 	}
-	attrs := maps.Clone(sp.attrs)
-	item := map[string]any{"traceId": sp.traceID, "spanId": sp.spanID, "name": clip(sp.name, 512), "kind": sp.kind,
-		"startTimeUnixNano": strconv.FormatInt(sp.start.UnixNano(), 10), "endTimeUnixNano": strconv.FormatInt(time.Now().UnixNano(), 10),
-		"attributes": attrs, "status": map[string]any{"code": 0}}
+	item := map[string]any{"traceId": sp.traceID, "spanId": sp.spanID, "name": sp.name, "kind": sp.kind,
+		"startTimeUnixNano": strconv.FormatInt(sp.start.UnixNano(), 10), "endTimeUnixNano": strconv.FormatInt(sp.start.Add(time.Since(sp.start)).UnixNano(), 10),
+		"attributes": sp.attrs, "status": map[string]any{"code": 0}}
 	if sp.parentID != "" {
 		item["parentSpanId"] = sp.parentID
 	}
@@ -113,8 +114,7 @@ func (sp *span) end() {
 }
 
 func (c *Client) queueSpan(item map[string]any) {
-	if item = c.hook(c.o.BeforeSendSpan, item, "BeforeSendSpan"); item == nil {
-		c.q.count("before_send", "span", 1)
+	if item = c.finish(item, c.o.BeforeSendSpan, "BeforeSendSpan", "span", (*scrubber).span); item == nil {
 		return
 	}
 	attrs, _ := item["attributes"].(map[string]any)
@@ -137,15 +137,9 @@ func (c *Client) SendSpan(d SpanData) {
 		return
 	}
 	defer c.guard("SendSpan")
-	item := map[string]any{"traceId": d.TraceID, "spanId": d.SpanID, "name": clip(d.Name, 512), "kind": d.Kind,
+	item := map[string]any{"traceId": d.TraceID, "spanId": d.SpanID, "name": d.Name, "kind": d.Kind,
 		"startTimeUnixNano": strconv.FormatInt(d.Start.UnixNano(), 10), "endTimeUnixNano": strconv.FormatInt(d.End.UnixNano(), 10),
-		"attributes": c.cleanMap(d.Attributes), "status": map[string]any{"code": 0}}
-	// The span's identity is what links it to a person; "session" in session.id would filter it.
-	for _, k := range []string{"user.id", "session.id", "device.id"} {
-		if v, ok := d.Attributes[k]; ok {
-			item["attributes"].(map[string]any)[k] = c.clean(v, 2)
-		}
-	}
+		"attributes": d.Attributes, "status": map[string]any{"code": 0}}
 	put(item, "parentSpanId", d.ParentSpanID)
 	if d.Failed {
 		item["status"] = map[string]any{"code": 2}
@@ -176,8 +170,75 @@ func (c *Client) identityAttrs(ctx context.Context, attrs map[string]any) {
 	put(attrs, "session.id", s)
 }
 
+// longValues are the attributes that may hold 16 KiB: a stack trace or a query.
+var longValues = map[string]bool{"exception.stacktrace": true, "db.query.text": true, "db.statement": true}
+
+// attributes are a span's or a log record's: at most 128, each value at most 2 KiB. The SDK's own
+// user.id, session.id and device.id are identity, not data, though session is on the redaction list.
+func (s *scrubber) attributes(v any) map[string]any {
+	in, _ := v.(map[string]any)
+	keys := maps.Keys(in)
+	if len(in) > 128 {
+		keys = slices.Values(slices.Sorted(keys)[:128])
+	}
+	out := make(map[string]any, min(len(in), 128))
+	for k := range keys {
+		limit := 2048
+		if longValues[k] {
+			limit = 16384
+		}
+		if id, ok := in[k].(string); ok && (k == "user.id" || k == "session.id" || k == "device.id") {
+			out[k] = clip(id, 255)
+		} else {
+			out[clip(k, 255)] = s.field(k, in[k], limit, 1)
+		}
+	}
+	return out
+}
+
+// span is a /v1/traces span before its attributes take their OTLP form.
+func (s *scrubber) span(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		switch k {
+		case "traceId", "spanId", "parentSpanId", "startTimeUnixNano", "endTimeUnixNano":
+			out[k] = plain(v, 64)
+		case "name":
+			out[k] = s.text(v, 512)
+		case "attributes":
+			out[k] = s.attributes(v)
+		case "kind", "status":
+			out[k] = s.value(v, 255, 1)
+		default:
+			out[k] = s.extra(v)
+		}
+	}
+	return out
+}
+
+// logRecord is a /v1/logs record before its body and attributes take their OTLP form.
+func (s *scrubber) logRecord(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		switch k {
+		case "timeUnixNano", "observedTimeUnixNano", "severityText", "traceId", "spanId":
+			out[k] = plain(v, 64)
+		case "body":
+			out[k] = s.text(v, 32768)
+		case "attributes":
+			out[k] = s.attributes(v)
+		case "severityNumber":
+			out[k] = s.value(v, 255, 1)
+		default:
+			out[k] = s.extra(v)
+		}
+	}
+	return out
+}
+
 // StartSpan runs fn in a span named name, under the request or span in ctx, and returns fn's error.
-func (c *Client) StartSpan(ctx context.Context, name string, fn func(context.Context) error) (err error) {
+// A Call's Attributes are the span's.
+func (c *Client) StartSpan(ctx context.Context, name string, fn func(context.Context) error, call ...Call) (err error) {
 	if fn == nil {
 		c.warn("span-fn", "StartSpan was given no function")
 		return nil
@@ -188,6 +249,7 @@ func (c *Client) StartSpan(ctx context.Context, name string, fn func(context.Con
 		func() {
 			defer c.guard("StartSpan")
 			sp = c.newSpan(ctx, name, KindInternal)
+			maps.Copy(sp.attrs, one(call).Attributes)
 		}()
 	}
 	if sp == nil {
@@ -277,6 +339,9 @@ func (c *Client) Serve(r *http.Request, route func() string, next func(*http.Req
 			return out
 		}
 		s.route = safe
+		if holdsFold(r.UserAgent(), bots...) {
+			s.sampled = false
+		}
 		sp = &span{c: c, traceID: s.traceID, spanID: s.rootID, parentID: s.parentID, kind: KindServer, start: time.Now(),
 			recording: s.sampled, root: true, attrs: map[string]any{"http.request.method": r.Method, "server.address": host(r.Host)}}
 		if r.URL != nil {
@@ -295,7 +360,7 @@ func (c *Client) Serve(r *http.Request, route func() string, next func(*http.Req
 		func() {
 			defer c.guard("Serve")
 			if p != nil {
-				c.capturePanic(ctx, p)
+				c.capturePanic(ctx, p, nil)
 				status = 500
 			}
 			if status == 0 {
@@ -420,11 +485,10 @@ func (t *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 			if sp.recording {
 				flags = "01"
 			}
-			req.Header.Set("traceparent", "00-"+sp.traceID+"-"+sp.spanID+"-"+flags)
-			if bag := c.baggage(ctx); bag != "" {
-				if old := req.Header.Get("baggage"); old != "" {
-					bag = old + "," + bag
-				}
+			if req.Header.Get("traceparent") == "" {
+				req.Header.Set("traceparent", "00-"+sp.traceID+"-"+sp.spanID+"-"+flags)
+			}
+			if bag := c.baggage(ctx); bag != "" && req.Header.Get("baggage") == "" {
 				req.Header.Set("baggage", bag)
 			}
 		}
@@ -492,50 +556,74 @@ func escape(s string) string {
 
 func (c *Client) resource() map[string]any {
 	r := map[string]any{"service.name": c.service, "deployment.environment.name": c.environment,
-		"telemetry.sdk.name": lib, "telemetry.sdk.language": "go", "telemetry.sdk.version": Version}
+		"telemetry.sdk.name": lib, "telemetry.sdk.language": "go", "telemetry.sdk.version": Version, "process.pid": os.Getpid()}
 	put(r, "service.version", c.release)
+	put(r, "host.name", c.o.ServerName)
 	return r
 }
 
-func otlpAttrs(m map[string]any) []map[string]any {
-	out := []map[string]any{}
+type otlpKV struct {
+	Key   string  `json:"key"`
+	Value otlpAny `json:"value"`
+}
+
+// otlpAny is an OTLP AnyValue: one field set, or none for null. An int travels as a string, as OTLP's JSON has it.
+type otlpAny struct {
+	String *string    `json:"stringValue,omitempty"`
+	Bool   *bool      `json:"boolValue,omitempty"`
+	Int    string     `json:"intValue,omitempty"`
+	Double *float64   `json:"doubleValue,omitempty"`
+	Array  *otlpArray `json:"arrayValue,omitempty"`
+	List   *otlpList  `json:"kvlistValue,omitempty"`
+}
+
+type otlpArray struct {
+	Values []otlpAny `json:"values"`
+}
+
+type otlpList struct {
+	Values []otlpKV `json:"values"`
+}
+
+func otlpAttrs(m map[string]any) []otlpKV {
+	out := make([]otlpKV, 0, len(m))
 	for _, k := range slices.Sorted(maps.Keys(m)) {
-		out = append(out, map[string]any{"key": k, "value": otlpValue(m[k])})
+		out = append(out, otlpKV{k, otlpValue(m[k])})
 	}
 	return out
 }
 
-func otlpValue(v any) map[string]any {
+func otlpValue(v any) otlpAny {
 	switch x := v.(type) {
 	case string:
-		return map[string]any{"stringValue": x}
+		return otlpAny{String: &x}
 	case bool:
-		return map[string]any{"boolValue": x}
+		return otlpAny{Bool: &x}
 	case float64:
 		if math.IsNaN(x) || math.IsInf(x, 0) {
-			return map[string]any{"stringValue": fmt.Sprint(x)}
+			return otlpAny{String: Ptr(fmt.Sprint(x))}
 		}
-		return map[string]any{"doubleValue": x}
+		return otlpAny{Double: &x}
 	case []any:
-		values := []map[string]any{}
+		values := make([]otlpAny, 0, len(x))
 		for _, e := range x {
 			values = append(values, otlpValue(e))
 		}
-		return map[string]any{"arrayValue": map[string]any{"values": values}}
+		return otlpAny{Array: &otlpArray{values}}
 	case map[string]any:
-		return map[string]any{"kvlistValue": map[string]any{"values": otlpAttrs(x)}}
+		return otlpAny{List: &otlpList{otlpAttrs(x)}}
 	case nil:
-		return map[string]any{}
+		return otlpAny{}
 	}
 	switch rv := reflect.ValueOf(v); rv.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return map[string]any{"intValue": strconv.FormatInt(rv.Int(), 10)}
+		return otlpAny{Int: strconv.FormatInt(rv.Int(), 10)}
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return map[string]any{"intValue": strconv.FormatUint(rv.Uint(), 10)}
+		return otlpAny{Int: strconv.FormatUint(rv.Uint(), 10)}
 	case reflect.Float32:
 		return otlpValue(rv.Float())
 	}
-	return map[string]any{"stringValue": fmt.Sprint(v)}
+	return otlpAny{String: Ptr(fmt.Sprint(v))}
 }
 
 // SlogHandler sends slog records at LogLevel (default Info) and above to Tasalio as logs, and an Error record
@@ -560,7 +648,7 @@ func (h *slogHandler) client() *Client {
 }
 
 func (h *slogHandler) Enabled(ctx context.Context, l slog.Level) bool {
-	return l >= h.client().o.LogLevel || h.next != nil && h.next.Enabled(ctx, l)
+	return l >= h.client().logLevel() || h.next != nil && h.next.Enabled(ctx, l)
 }
 
 func (h *slogHandler) Handle(ctx context.Context, r slog.Record) error {
@@ -568,7 +656,7 @@ func (h *slogHandler) Handle(ctx context.Context, r slog.Record) error {
 	if h.next != nil && h.next.Enabled(ctx, r.Level) {
 		err = h.next.Handle(ctx, r)
 	}
-	if r.Level >= h.client().o.LogLevel && !isInternal(ctx) {
+	if r.Level >= h.client().logLevel() && !isInternal(ctx) {
 		h.client().logRecord(ctx, r, h.attrs, h.group)
 	}
 	return err
@@ -599,12 +687,66 @@ func (h *slogHandler) WithGroup(name string) slog.Handler {
 	return &n
 }
 
+// logLevel is the lowest level sent as a log: LogLevel, else TASALIO_LOG_LEVEL, else Info.
+func (c *Client) logLevel() slog.Level {
+	if c.minLog == nil {
+		return slog.LevelInfo
+	}
+	return c.minLog.Level()
+}
+
+func envLevel(name string) slog.Leveler {
+	v := strings.ToLower(env(name))
+	switch v {
+	case "":
+		return nil
+	case "off", "none":
+		return LevelOff
+	case "warning":
+		v = "warn"
+	}
+	var l slog.Level
+	if l.UnmarshalText([]byte(v)) != nil {
+		return nil
+	}
+	return l
+}
+
+// admitLog is false for a line past MaxLogsPerSecond, once a burst of ten times the rate is used up.
+func (c *Client) admitLog() bool {
+	if c.logRate <= 0 {
+		return true
+	}
+	now := time.Now()
+	c.valve.Lock()
+	defer c.valve.Unlock()
+	rate := float64(c.logRate)
+	if c.logAt.IsZero() {
+		c.logTokens = rate * 10
+	}
+	c.logTokens = min(rate*10, c.logTokens+now.Sub(c.logAt).Seconds()*rate)
+	c.logAt = now
+	if c.logTokens < 1 {
+		return false
+	}
+	c.logTokens--
+	return true
+}
+
 func (c *Client) logRecord(ctx context.Context, r slog.Record, pre []slog.Attr, group string) {
 	set := c.now()
 	if set == nil {
 		return
 	}
 	defer c.guard("slog")
+	send := set.logs
+	if send && !c.admitLog() {
+		c.warn("log-valve", "more log lines than MaxLogsPerSecond; the rest are dropped")
+		c.q.count("ratelimit", "log", 1)
+		if send = false; r.Level < slog.LevelError {
+			return
+		}
+	}
 	ctx = ctxOr(ctx)
 	attrs := map[string]any{}
 	var failure error
@@ -612,19 +754,13 @@ func (c *Client) logRecord(ctx context.Context, r slog.Record, pre []slog.Attr, 
 	add = func(prefix string, a slog.Attr) {
 		v := a.Value.Resolve()
 		key := prefix + a.Key
-		switch {
-		case v.Kind() == slog.KindGroup:
+		switch v.Kind() {
+		case slog.KindGroup:
 			for _, g := range v.Group() {
 				add(key+".", g)
 			}
-			return
-		case c.redacted(a.Key):
-			attrs[key] = "[Filtered]"
-			return
-		}
-		switch v.Kind() {
 		case slog.KindString:
-			attrs[key] = clip(v.String(), 8192)
+			attrs[key] = v.String()
 		case slog.KindInt64:
 			attrs[key] = v.Int64()
 		case slog.KindUint64:
@@ -634,18 +770,15 @@ func (c *Client) logRecord(ctx context.Context, r slog.Record, pre []slog.Attr, 
 		case slog.KindBool:
 			attrs[key] = v.Bool()
 		case slog.KindDuration:
-			attrs[key] = v.Duration().String()
+			attrs[key] = v.Duration()
 		case slog.KindTime:
-			attrs[key] = v.Time().UTC().Format(time.RFC3339Nano)
+			attrs[key] = v.Time()
 		default:
-			if e, ok := v.Any().(error); ok {
-				if failure == nil {
-					failure = e
-				}
-				attrs[key] = clip(e.Error(), 8192)
-				return
+			attrs[key] = v.Any()
+			if e, ok := v.Any().(error); ok && failure == nil && r.Level >= slog.LevelError {
+				failure = e
+				attrs[key] = message(e)
 			}
-			attrs[key] = c.clean(v.Any(), 2)
 		}
 	}
 	for _, a := range pre {
@@ -655,27 +788,39 @@ func (c *Client) logRecord(ctx context.Context, r slog.Record, pre []slog.Attr, 
 		add(group, a)
 		return true
 	})
-	if set.logs {
+	if send {
+		body := r.Message
+		if failure != nil {
+			kind := reflect.TypeOf(failure).String()
+			attrs["exception.type"], attrs["exception.message"] = kind, message(failure)
+			if body == "" {
+				body = strings.TrimLeft(kind, "*") + ": " + message(failure)
+			}
+		}
 		c.identityAttrs(ctx, attrs)
 		at := r.Time
 		if at.IsZero() {
 			at = time.Now()
 		}
 		item := map[string]any{"timeUnixNano": strconv.FormatInt(at.UnixNano(), 10), "observedTimeUnixNano": strconv.FormatInt(time.Now().UnixNano(), 10),
-			"severityNumber": min(24, max(1, int(r.Level)+9)), "severityText": strings.ToLower(r.Level.String()), "body": clip(r.Message, 16384), "attributes": attrs}
+			"severityNumber": min(24, max(1, int(r.Level)+9)), "severityText": strings.ToLower(r.Level.String()), "body": body, "attributes": attrs}
 		trace, spanID, _ := c.traceOf(ctx)
 		put(item, "traceId", trace)
 		put(item, "spanId", spanID)
-		if item = c.hook(c.o.BeforeSendLog, item, "BeforeSendLog"); item != nil {
+		if item = c.finish(item, c.o.BeforeSendLog, "BeforeSendLog", "log", (*scrubber).logRecord); item != nil {
 			a, _ := item["attributes"].(map[string]any)
+			if text, ok := item["body"].(string); !ok || text == "" && len(a) > 0 {
+				// A record with no message says what it carries, as a logger given a map in place of one would.
+				b, _ := json.Marshal(pick(item["body"], any(a)))
+				item["body"] = clip(string(b), 32768)
+			}
 			item["attributes"] = otlpAttrs(a)
-			item["body"] = map[string]any{"stringValue": fmt.Sprint(item["body"])}
+			item["body"] = map[string]any{"stringValue": item["body"]}
 			c.q.add("log", item)
-		} else {
-			c.q.count("before_send", "log", 1)
 		}
 	}
-	if failure != nil && r.Level >= slog.LevelError {
-		c.report(ctx, set, c.exceptions(failure, callers()), "logger", false, Call{})
+	if failure != nil {
+		exs, own := c.exceptions(failure, callers())
+		c.report(ctx, set, exs, "logger", !own, Call{})
 	}
 }

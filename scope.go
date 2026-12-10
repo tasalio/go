@@ -38,11 +38,14 @@ type Breadcrumb struct {
 // Call carries per-call options. UserID and DeviceID apply to that call only.
 type Call struct {
 	UserID, DeviceID string
+	EventID          string            // Track and captures: the caller's own UUID, so a retried job sends the same record again
+	Timestamp        time.Time         // Track and captures: when it happened; default now
 	Unhandled        bool              // captures: the app did not handle it
 	Level            string            // captures: fatal, error, warning or info
 	Tags             map[string]string // captures
 	Context          map[string]any    // captures
 	Mechanism        string            // captures: how it was caught, such as framework; default manual
+	Attributes       map[string]any    // StartSpan: the span's attributes
 }
 
 func one(call []Call) Call {
@@ -288,10 +291,7 @@ func (c *Client) SetContext(ctx context.Context, name string, value any) {
 		return
 	}
 	defer c.guard("SetContext")
-	var v any = "[Filtered]"
-	if !c.redacted(name) {
-		v = c.clean(value, 2)
-	}
+	v := c.scrub(true).field(name, value, 255, 2)
 	s := c.scope(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -307,7 +307,7 @@ func (c *Client) Register(ctx context.Context, props map[string]any) {
 		return
 	}
 	defer c.guard("Register")
-	clean := c.cleanMap(props)
+	clean, _ := c.scrub(true).value(props, 255, 1).(map[string]any)
 	s := c.scope(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -333,18 +333,18 @@ func (c *Client) AddBreadcrumb(ctx context.Context, b Breadcrumb) {
 		return
 	}
 	defer c.guard("AddBreadcrumb")
-	item := map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "category": clip(b.Category, 128), "message": clip(b.Message, 1024)}
-	if b.Level != "" {
-		item["level"] = b.Level
-	}
-	if len(b.Data) > 0 {
-		item["data"] = c.cleanMap(b.Data)
-	}
 	s := c.unit(ctx, "AddBreadcrumb")
 	if s == nil {
 		return
 	}
-	if item = c.hook(c.o.BeforeBreadcrumb, item, "BeforeBreadcrumb"); item == nil {
+	item := map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "category": b.Category, "message": b.Message}
+	if b.Level != "" {
+		item["level"] = b.Level
+	}
+	if len(b.Data) > 0 {
+		item["data"] = b.Data
+	}
+	if item = c.finish(item, c.o.BeforeBreadcrumb, "BeforeBreadcrumb", "", (*scrubber).crumb); item == nil {
 		return
 	}
 	s.mu.Lock()

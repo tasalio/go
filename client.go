@@ -6,7 +6,10 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"os"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +27,11 @@ type Client struct {
 	flushAt                       int
 	interval, timeout, shutdown   time.Duration
 	redact                        [][]string
+	redactRe                      []*regexp.Regexp
+	literals, headers             []string
+	contextLines, maxErrors       int
+	minLog                        slog.Leveler
+	logRate                       int
 	ignore                        []*regexp.Regexp
 	ignoreText                    []string
 	logger                        *slog.Logger
@@ -41,19 +49,32 @@ type Client struct {
 	bg, live  context.Context // background flushes and config end when Close starts, pings when it ends
 	stopBg    context.CancelFunc
 	stopLive  context.CancelFunc
-	checkIns  chan checkIn
+	beats     bool
+	checkIns  chan ping
 	pinging   int
 	pinged    chan struct{}
+	gone      map[string]bool // handles the server does not know: never checked in again
+	workers   map[string]*Heartbeat
+	said      map[string]bool
 	closing   atomic.Bool
 	closed    chan struct{}
 	closeOnce sync.Once
 	closeOK   bool
+	signals   bool
 	closeDone chan struct{}
 
 	mu     sync.Mutex
 	logged map[string]time.Time
 	seen   map[string]time.Time
+	shapes map[string]*errorShape
 	traces map[string]int
+
+	keyMu   sync.RWMutex
+	keySeen map[string]bool
+
+	valve     sync.Mutex
+	logAt     time.Time
+	logTokens float64
 }
 
 type settings struct {
@@ -65,7 +86,7 @@ type settings struct {
 // New builds a client. It never fails: without a key it logs one error and sends nothing.
 func New(o Options) (c *Client) {
 	c = &Client{o: o, closed: make(chan struct{}), closeDone: make(chan struct{}), base: &scope{}, configLoaded: make(chan struct{}),
-		logged: map[string]time.Time{}, seen: map[string]time.Time{}, traces: map[string]int{}, wake: make(chan struct{}, 1)}
+		logged: map[string]time.Time{}, seen: map[string]time.Time{}, shapes: map[string]*errorShape{}, gone: map[string]bool{}, workers: map[string]*Heartbeat{}, said: map[string]bool{}, traces: map[string]int{}, wake: make(chan struct{}, 1)}
 	c.logger = o.Logger
 	defer func() {
 		if p := recover(); p != nil {
@@ -91,7 +112,7 @@ func New(o Options) (c *Client) {
 		c.o.Debug = *v
 	}
 	c.host = strings.TrimRight(pick(pick(o.Host, env("TASALIO_HOST")), "https://in.tasalio.com"), "/")
-	c.release = pick(o.Release, detectRelease())
+	c.release = pick(o.Release, detectRelease(os.Getenv))
 	c.environment = pick(pick(o.Environment, env("TASALIO_ENVIRONMENT")), "production")
 	c.service = pick(pick(o.Service, env("TASALIO_SERVICE")), serviceName())
 	c.flushAt = o.FlushAt
@@ -101,10 +122,33 @@ func New(o Options) (c *Client) {
 	c.interval = c.ms(o.FlushIntervalMs, 5000)
 	c.timeout = c.ms(o.RequestTimeoutMs, 10000)
 	c.shutdown = c.ms(o.ShutdownTimeoutMs, 2000)
-	for _, k := range append([]string{"password", "passwd", "pwd", "secret", "token", "auth", "authorization", "api key", "apikey", "private key", "jwt", "bearer", "session", "session id", "sessionid", "sid", "cookie", "set cookie", "csrf", "xsrf", "credential", "credentials", "card number", "cvv", "ssn", "iban"}, o.RedactedKeys...) {
-		if w := words(k); len(w) > 0 {
+	for _, k := range o.RedactedKeys {
+		if w, re := keyRule(k); re != nil {
+			c.redactRe = append(c.redactRe, re)
+		} else if len(w) > 0 {
 			c.redact = append(c.redact, w)
 		}
+	}
+	c.setLiterals(on(o.RedactEnvValues))
+	for _, h := range o.RequestHeaders {
+		c.headers = append(c.headers, strings.ToLower(strings.TrimSpace(h)))
+	}
+	c.contextLines = 5
+	if o.SourceContextLines != nil {
+		c.contextLines = min(max(*o.SourceContextLines, 0), 50)
+	}
+	c.maxErrors = o.MaxErrorsPerMinute
+	if c.maxErrors <= 0 {
+		c.maxErrors = 100
+	}
+	if c.minLog = o.LogLevel; c.minLog == nil {
+		c.minLog = envLevel("TASALIO_LOG_LEVEL")
+	}
+	c.logRate = 1000
+	if o.MaxLogsPerSecond != nil {
+		c.logRate = *o.MaxLogsPerSecond
+	} else if n, err := strconv.Atoi(env("TASALIO_MAX_LOGS_PER_SECOND")); err == nil && n >= 0 {
+		c.logRate = n
 	}
 	for _, s := range o.IgnoreErrors {
 		if len(s) > 2 && s[0] == '/' && s[len(s)-1] == '/' {
@@ -141,10 +185,19 @@ func New(o Options) (c *Client) {
 	c.q = newSender(c)
 	c.bg, c.stopBg = context.WithCancel(context.Background())
 	c.live, c.stopLive = context.WithCancel(context.Background())
-	c.checkIns = make(chan checkIn, 100)
+	c.checkIns = make(chan ping, 100)
+	if beats := pick(o.Heartbeats, envBool("TASALIO_HEARTBEATS")); beats != nil {
+		c.beats = *beats
+	} else {
+		c.beats = !slices.Contains([]string{"development", "dev", "local", "test", "testing"}, strings.ToLower(c.environment))
+	}
 	go c.loop()
 	go c.pings()
 	go c.loadConfig()
+	if on(pick(o.HandleSignals, envBool("TASALIO_HANDLE_SIGNALS"))) {
+		c.signals = true
+		watchSignals(c)
+	}
 	return c
 }
 
@@ -229,6 +282,17 @@ func (c *Client) say(level slog.Level, cause, msg string) {
 	logger.Log(internal, level, "tasalio: "+msg)
 }
 
+// first is true once per cause, for what is said once in the life of the client.
+func (c *Client) first(cause string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.said[cause] || len(c.said) >= 1000 {
+		return false
+	}
+	c.said[cause] = true
+	return true
+}
+
 func (c *Client) debug(msg string)        { c.say(slog.LevelDebug, msg, msg) }
 func (c *Client) warn(cause, msg string)  { c.say(slog.LevelWarn, cause, msg) }
 func (c *Client) error(cause, msg string) { c.say(slog.LevelError, cause, msg) }
@@ -254,7 +318,7 @@ func (c *Client) FlushWithContext(ctx context.Context) bool {
 }
 
 func (c *Client) flush(ctx context.Context) bool {
-	ok := c.q.flush(ctx)
+	ok := c.q.flush(ctx, true)
 	select {
 	case <-c.pingsSent():
 		return ok
@@ -273,6 +337,9 @@ func (c *Client) Close(timeout time.Duration) bool {
 		defer close(c.closeDone)
 		defer c.guard("Close")
 		c.closing.Store(true)
+		if c.signals {
+			unwatchSignals(c)
+		}
 		c.stopBg()
 		if timeout <= 0 {
 			timeout = c.shutdown
@@ -343,7 +410,7 @@ func (c *Client) Recover(ctx context.Context) {
 func (c *Client) crashed(ctx context.Context, p any) {
 	func() {
 		defer c.guard("Recover")
-		c.capturePanic(ctx, p)
+		c.capturePanic(ctx, p, nil)
 		c.Flush(c.shutdown)
 	}()
 	panic(p)

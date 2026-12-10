@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -34,7 +35,8 @@ func (c *Client) CaptureException(ctx context.Context, err error, call ...Call) 
 	}
 	defer c.guard("CaptureException")
 	cl := one(call)
-	return c.report(ctx, set, c.exceptions(err, callers()), pick(cl.Mechanism, "manual"), false, cl)
+	exs, own := c.exceptions(err, callers())
+	return c.report(ctx, set, exs, pick(cl.Mechanism, "manual"), !own, cl)
 }
 
 // CaptureMessage sends a message as an error. Level defaults to info.
@@ -48,34 +50,34 @@ func (c *Client) CaptureMessage(ctx context.Context, msg string, call ...Call) s
 	if cl.Level == "" {
 		cl.Level = "info"
 	}
-	ex := map[string]any{"type": "Message", "value": clip(msg, 8192)}
+	ex := map[string]any{"type": "Message", "value": clip(msg, 8192+1024)}
 	if fr := c.frames(callers()); len(fr) > 0 {
 		ex["stack"] = fr
 	}
 	return c.report(ctx, set, []map[string]any{ex}, pick(cl.Mechanism, "manual"), true, cl)
 }
 
-func (c *Client) capturePanic(ctx context.Context, p any) {
+func (c *Client) capturePanic(ctx context.Context, p any, tags map[string]string) string {
 	set := c.now()
 	if set == nil || p == http.ErrAbortHandler {
-		return
+		return ""
 	}
 	site := panicSite(callers())
 	var exs []map[string]any
 	if err, ok := p.(error); ok {
 		if disconnected(err) {
 			c.debug("a panic from a client that went away was not reported: " + err.Error())
-			return
+			return ""
 		}
-		exs = c.exceptions(err, site)
+		exs, _ = c.exceptions(err, site)
 	} else {
-		ex := map[string]any{"type": "panic", "value": clip(fmt.Sprint(p), 8192)}
+		ex := map[string]any{"type": "panic", "value": clip(fmt.Sprint(p), 8192+1024)}
 		if fr := c.frames(site); len(fr) > 0 {
 			ex["stack"] = fr
 		}
 		exs = []map[string]any{ex}
 	}
-	c.report(ctx, set, exs, "panic", false, Call{Unhandled: true})
+	return c.report(ctx, set, exs, "panic", false, Call{Unhandled: true, Tags: tags})
 }
 
 // disconnected is a write to a client that closed the connection: noise, not a crash.
@@ -127,20 +129,23 @@ func chain(err error) []error {
 	return out
 }
 
-func (c *Client) exceptions(err error, site []uintptr) []map[string]any {
-	var out []map[string]any
+// exceptions are err and its causes, each with the stack it carries. own is false when err carries none
+// and got the capture site's instead.
+func (c *Client) exceptions(err error, site []uintptr) (out []map[string]any, own bool) {
 	for i, e := range chain(err) {
-		ex := map[string]any{"type": clip(reflect.TypeOf(e).String(), 256), "value": clip(message(e), 8192)}
+		ex := map[string]any{"type": reflect.TypeOf(e).String(), "value": clip(message(e), 8192+1024)}
 		pcs := stackOf(e)
-		if pcs == nil && i == 0 {
-			pcs = site
+		if i == 0 {
+			if own = pcs != nil; !own {
+				pcs = site
+			}
 		}
 		if fr := c.frames(pcs); len(fr) > 0 {
 			ex["stack"] = fr
 		}
 		out = append(out, ex)
 	}
-	return out
+	return out, own
 }
 
 // message is the error's text with the URL a *url.Error names reduced.
@@ -172,7 +177,7 @@ func stackOf(e error) []uintptr {
 		}
 		list := m.Call(nil)[0]
 		var pcs []uintptr
-		for i := 0; i < list.Len(); i++ {
+		for i := 0; i < list.Len() && i < 512; i++ {
 			f := reflect.Indirect(list.Index(i))
 			if f.Kind() == reflect.Struct {
 				if f = f.FieldByName("ProgramCounter"); !f.IsValid() {
@@ -204,11 +209,13 @@ func ours(fn string) bool {
 	return false
 }
 
-// frames are crash last, at most 50, without the runtime's and the SDK's own.
+// frames are crash last, at most 50, without the runtime's and the SDK's own. A stack an error
+// brought itself is read no deeper than 512 calls.
 func (c *Client) frames(pcs []uintptr) []map[string]any {
 	if len(pcs) == 0 {
 		return nil
 	}
+	pcs = pcs[:min(len(pcs), 512)]
 	var out []map[string]any
 	it := runtime.CallersFrames(pcs)
 	for {
@@ -236,35 +243,56 @@ func (c *Client) frame(f runtime.Frame) map[string]any {
 	first, _, _ := strings.Cut(module, "/")
 	inApp := mainModule != "" && (module == mainModule || strings.HasPrefix(module, mainModule+"/")) || module == "main" ||
 		strings.Contains(first, ".") && !strings.Contains(f.File, "/pkg/mod/") && !strings.Contains(f.File, "/vendor/") && !strings.Contains(f.File, "@v")
-	out := map[string]any{"file": clip(f.File, 512), "line": f.Line, "function": clip(function, 512), "module": clip(module, 512), "in_app": inApp}
-	if inApp {
-		if lines := source(f.File); f.Line > 0 && f.Line <= len(lines) {
+	out := map[string]any{"file": f.File, "line": f.Line, "function": function, "module": module, "in_app": inApp}
+	if n := c.contextLines; inApp && n > 0 {
+		if src := source(f.File); f.Line > 0 && f.Line <= len(src.lines) {
 			i := f.Line - 1
-			out["pre_context"] = lines[max(0, i-5):i]
-			out["context_line"] = lines[i]
-			out["post_context"] = lines[i+1 : min(len(lines), i+6)]
+			out["pre_context"] = src.read(max(0, i-n), i)
+			out["context_line"] = src.read(i, i+1)[0]
+			out["post_context"] = src.read(i+1, min(len(src.lines), i+1+n))
 		}
+	}
+	return out
+}
+
+// sourceFile is a file's lines, each cut to 256 bytes and passed through the value patterns the first time it is sent.
+type sourceFile struct {
+	mu      sync.Mutex
+	lines   []string
+	checked []bool
+}
+
+func (f *sourceFile) read(from, to int) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, 0, to-from)
+	for i := from; i < to; i++ {
+		if !f.checked[i] {
+			f.lines[i], f.checked[i] = patterns(clip(f.lines[i], 256)), true
+		}
+		out = append(out, f.lines[i])
 	}
 	return out
 }
 
 var sources sync.Map
 
-// source is a file's lines, read once; nil when it cannot be read or is large.
-func source(file string) []string {
+// source is a file read once: no lines when it is not a regular file (a FIFO would block), is over 2 MB or cannot be read.
+func source(file string) *sourceFile {
 	if v, ok := sources.Load(file); ok {
-		return v.([]string)
+		return v.(*sourceFile)
 	}
-	var lines []string
-	if st, err := os.Stat(file); err == nil && st.Size() < 1<<20 {
+	src := &sourceFile{}
+	if st, err := os.Stat(file); err == nil && st.Mode().IsRegular() && st.Size() <= 2<<20 {
 		if b, err := os.ReadFile(file); err == nil {
 			for _, l := range bytes.Split(b, []byte("\n")) {
-				lines = append(lines, clip(strings.TrimRight(string(l), "\r"), 512))
+				src.lines = append(src.lines, strings.TrimRight(string(l), "\r"))
 			}
+			src.checked = make([]bool, len(src.lines))
 		}
 	}
-	sources.Store(file, lines)
-	return lines
+	v, _ := sources.LoadOrStore(file, src)
+	return v.(*sourceFile)
 }
 
 func (c *Client) ignored(typ, msg string) bool {
@@ -306,16 +334,25 @@ func (c *Client) report(ctx context.Context, set *settings, exs []map[string]any
 	if !ok {
 		c.warn("invalid-call-id", "an error named a user or device that is not an id; it is sent without identity")
 	}
-	if c.repeat(typ, msg, exs, user, device) {
+	shape := typ + "\x00" + msg
+	if fr, _ := exs[0]["stack"].([]map[string]any); len(fr) > 0 {
+		shape += "\x00" + fmt.Sprint(fr[len(fr)-1]["function"])
+	}
+	if c.repeat(shape + "\x00" + user + "\x00" + device) {
 		c.q.count("deduplicated", "error", 1)
+		return ""
+	}
+	if c.storm(shape) {
+		c.warn("error-valve", "an error is being captured more than MaxErrorsPerMinute times a minute; the rest are dropped")
+		c.q.count("ratelimit", "error", 1)
 		return ""
 	}
 	level := call.Level
 	if level == "" {
 		level = "error"
 	}
-	id := uuid()
-	item := map[string]any{"event_id": id, "timestamp": stamp(), "level": level, "release": c.release, "environment": c.environment,
+	id := c.eventID(call)
+	item := map[string]any{"event_id": id, "timestamp": stamp(call.Timestamp), "level": level, "release": c.release, "environment": c.environment,
 		"exceptions": exs, "mechanism": map[string]any{"type": mech, "handled": !call.Unhandled, "synthetic": synthetic}}
 	put(item, "user_id", user)
 	put(item, "device_id", device)
@@ -325,23 +362,19 @@ func (c *Client) report(ctx context.Context, set *settings, exs []map[string]any
 	put(item, "span_id", span)
 
 	s.mu.Lock()
-	tags := map[string]any{}
+	tags := make(map[string]any, len(s.tags)+len(call.Tags))
 	for k, v := range s.tags {
 		tags[k] = v
 	}
-	extra := map[string]any{}
-	for k, v := range s.extra {
-		extra[k] = v
-	}
+	extra := make(map[string]any, len(s.extra)+len(call.Context)+1)
+	maps.Copy(extra, s.extra)
 	crumbs := slices.Clone(s.crumbs)
 	req, route := s.req, s.route
 	s.mu.Unlock()
 	for k, v := range call.Tags {
 		tags[k] = v
 	}
-	for k, v := range c.cleanMap(call.Context) {
-		extra[k] = v
-	}
+	maps.Copy(extra, call.Context)
 	rt := ""
 	if route != nil {
 		rt = route()
@@ -350,7 +383,7 @@ func (c *Client) report(ctx context.Context, set *settings, exs []map[string]any
 		extra["$route"] = rt
 	}
 	if len(tags) > 0 {
-		item["tags"] = c.tags(tags)
+		item["tags"] = tags
 	}
 	if len(extra) > 0 {
 		item["context"] = extra
@@ -361,8 +394,7 @@ func (c *Client) report(ctx context.Context, set *settings, exs []map[string]any
 	if req != nil {
 		item["request"] = c.request(req, rt)
 	}
-	if item = c.hook(c.o.BeforeSend, item, "BeforeSend"); item == nil {
-		c.q.count("before_send", "error", 1)
+	if item = c.finish(item, c.o.BeforeSend, "BeforeSend", "error", (*scrubber).problem); item == nil {
 		return ""
 	}
 	if set.errorRate < 1 && !selftest.Is(ctx) && rand.Float64() >= set.errorRate {
@@ -375,33 +407,131 @@ func (c *Client) report(ctx context.Context, set *settings, exs []map[string]any
 	return id
 }
 
-func (c *Client) tags(in map[string]any) map[string]any {
-	out := map[string]any{}
-	for _, k := range slices.Sorted(func(yield func(string) bool) {
-		for k := range in {
-			if !yield(k) {
-				return
+// problem is a /v1/errors item.
+func (s *scrubber) problem(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		switch k {
+		case "event_id", "timestamp", "level", "release", "environment", "user_id", "device_id", "session_id", "trace_id", "span_id":
+			out[k] = plain(v, 255)
+		case "exceptions":
+			out[k] = each(v, 5, s.exception)
+		case "breadcrumbs":
+			out[k] = each(v, 50, s.crumb)
+		case "tags":
+			out[k] = s.tags(v)
+		case "context", "mechanism":
+			out[k] = s.value(v, 255, 1)
+		case "request":
+			out[k] = s.request(v)
+		default:
+			out[k] = s.extra(v)
+		}
+	}
+	return out
+}
+
+// each shapes the records of a list, at most limit of them, whether the SDK or a hook made it.
+func each(v any, limit int, shape func(map[string]any) map[string]any) []map[string]any {
+	var out []map[string]any
+	switch list := v.(type) {
+	case []map[string]any:
+		for _, m := range list {
+			out = append(out, shape(m))
+		}
+	case []any:
+		for _, e := range list {
+			if m, ok := e.(map[string]any); ok {
+				out = append(out, shape(m))
 			}
 		}
-	}) {
+	}
+	return out[:min(len(out), limit)]
+}
+
+func (s *scrubber) exception(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		switch k {
+		case "type":
+			out[k] = plain(v, 256)
+		case "value":
+			out[k] = s.text(v, 8192)
+		case "stack":
+			out[k] = each(v, 50, s.frame)
+		default:
+			out[k] = s.extra(v)
+		}
+	}
+	return out
+}
+
+func (s *scrubber) frame(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		switch k {
+		case "file", "function", "module":
+			out[k] = plain(v, 512)
+		case "context_line":
+			if line, ok := v.(string); ok {
+				out[k] = s.lines([]string{line})[0]
+			}
+		case "pre_context", "post_context":
+			switch lines := v.(type) {
+			case []string:
+				out[k] = s.lines(lines)
+			case []any:
+				text := make([]string, 0, len(lines))
+				for _, l := range lines {
+					line, _ := l.(string)
+					text = append(text, line)
+				}
+				out[k] = s.lines(text)
+			}
+		default:
+			out[k] = s.value(v, 255, 4)
+		}
+	}
+	return out
+}
+
+// lines are source lines. Untouched by a hook they are as source() filtered them, and only the client's own values are left to mask.
+func (s *scrubber) lines(in []string) []string {
+	out := make([]string, len(in))
+	for i, line := range in {
+		switch {
+		case !s.redact:
+			out[i] = clip(line, 256+1024)
+		case s.fresh:
+			out[i] = clip(s.c.literal(line), 256)
+		default:
+			out[i] = s.c.text(line, 256)
+		}
+	}
+	return out
+}
+
+// tags are at most 32 strings, a value under a key on the redaction list filtered.
+func (s *scrubber) tags(v any) map[string]any {
+	in, _ := s.value(v, 200, 3).(map[string]any)
+	out := make(map[string]any, min(len(in), 32))
+	for _, k := range slices.Sorted(maps.Keys(in)) {
 		if len(out) == 32 {
 			break
 		}
-		if c.redacted(k) {
-			out[clip(k, 32)] = "[Filtered]"
-		} else {
-			out[clip(k, 32)] = clip(fmt.Sprint(in[k]), 200)
+		switch value := in[k].(type) {
+		case string:
+			out[clip(k, 32)] = value
+		case map[string]any, []any, nil:
+		default:
+			out[clip(k, 32)] = fmt.Sprint(value)
 		}
 	}
 	return out
 }
 
 // repeat is true for the same error from the same actor within two seconds of its first sighting.
-func (c *Client) repeat(typ, msg string, exs []map[string]any, user, device string) bool {
-	key := typ + "\x00" + msg + "\x00" + user + "\x00" + device
-	if fr, _ := exs[0]["stack"].([]map[string]any); len(fr) > 0 {
-		key += "\x00" + fmt.Sprint(fr[len(fr)-1]["function"])
-	}
+func (c *Client) repeat(key string) bool {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -413,4 +543,36 @@ func (c *Client) repeat(typ, msg string, exs []map[string]any, user, device stri
 	}
 	c.seen[key] = now
 	return false
+}
+
+type errorShape struct {
+	since, last time.Time
+	n           int
+}
+
+// storm is true once one error shape, whoever met it, was sent MaxErrorsPerMinute times this minute. It follows 50 shapes.
+func (c *Client) storm(shape string) bool {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.shapes[shape]
+	if e == nil {
+		if len(c.shapes) >= 50 {
+			oldest := ""
+			for k, v := range c.shapes {
+				if oldest == "" || v.last.Before(c.shapes[oldest].last) {
+					oldest = k
+				}
+			}
+			delete(c.shapes, oldest)
+		}
+		e = &errorShape{since: now}
+		c.shapes[shape] = e
+	}
+	if now.Sub(e.since) >= time.Minute {
+		e.since, e.n = now, 0
+	}
+	e.last = now
+	e.n++
+	return e.n > c.maxErrors
 }

@@ -126,11 +126,13 @@ func TestEveryRequestNamesTheSDKAndOnlyIngestRequestsCarryTheKeyAsABearerToken(t
 	c.Track(ctx, "signed_up", nil)
 	c.Logger().Info("hello")
 	c.StartSpan(ctx, "work", func(context.Context) error { return nil })
-	c.CheckIn(ctx, "nightly", "ok", "")
+	token := "0123456789abcdef0123456789abcdef"
+	c.CheckIn(ctx, "nightly", "ok")
+	c.CheckIn(ctx, token, "ok")
 	c.Close(5 * time.Second)
-	for _, path := range []string{"/v1/config", "/v1/errors", "/v1/batch", "/v1/logs", "/v1/traces", "/v1/check-ins/nightly"} {
+	for _, path := range []string{"/v1/config", "/v1/errors", "/v1/batch", "/v1/logs", "/v1/traces", "/v1/check-ins", "/v1/check-ins/" + token} {
 		want := "tasalio-go/" + tasalio.Version + " | Bearer tsl_sk_x"
-		if path == "/v1/check-ins/nightly" {
+		if path == "/v1/check-ins/"+token {
 			want = "tasalio-go/" + tasalio.Version + " | "
 		}
 		if got, ok := rt.seen[path]; !ok || got != want {
