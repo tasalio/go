@@ -879,7 +879,7 @@ func TestOutgoingHeadersTheAppSetUnderAnyCase(t *testing.T) {
 	}))
 	ctx := c.ScopeFromRequest(httptest.NewRequest("GET", "/", nil))
 	req := httptest.NewRequest("GET", "https://api.test/x", nil).WithContext(ctx)
-	req.Header["traceparent"] = []string{"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}
+	req.Header["traceparent"] = []string{"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"} //lint:ignore SA1008 an app may set a raw lowercase key, the case under test
 	rt.RoundTrip(req)
 	if n := len(got["traceparent"]) + len(got["Traceparent"]); n != 1 {
 		t.Errorf("%d traceparent headers went out, want the app's one", n)
