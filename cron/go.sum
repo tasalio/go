@@ -1,2 +1,4 @@
 github.com/robfig/cron/v3 v3.0.1 h1:WdRxkvbJztn8LMz/QEvLN5sBU+xKpSqwwUO1Pjr4qDs=
 github.com/robfig/cron/v3 v3.0.1/go.mod h1:eQICP3HwyT7UooqI/z+Ov+PtYAWygg1TEWWzGIFLtro=
+github.com/tasalio/go v0.4.0 h1:KhX9gzyGgs/yUY5BC4oF2lTh5nqqyMpXjWcvPPuuecU=
+github.com/tasalio/go v0.4.0/go.mod h1:FIjCQPD3Tt8RYThMLf9aYHRgkYC+J7N6KlXzJAPQwH8=
