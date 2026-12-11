@@ -16,7 +16,7 @@ const (
 const LevelOff = slog.Level(math.MaxInt32)
     LevelOff as Options.LogLevel sends no log records.
 
-const Version = "0.4.0"
+const Version = "0.5.0"
     Version is the SDK version sent as $lib_version.
 
 
