@@ -114,6 +114,9 @@ func chain(err error) []error {
 			return
 		}
 		out = append(out, e)
+		if nilPointer(e) {
+			return
+		}
 		switch u := e.(type) {
 		case interface{ Unwrap() []error }:
 			for _, x := range u.Unwrap() {
@@ -150,6 +153,9 @@ func (c *Client) exceptions(err error, site []uintptr) (out []map[string]any, ow
 
 // message is the error's text with the URL a *url.Error names reduced.
 func message(e error) string {
+	if nilPointer(e) {
+		return "<nil>"
+	}
 	msg := e.Error()
 	var ue *url.Error
 	if errors.As(e, &ue) {
@@ -158,9 +164,18 @@ func message(e error) string {
 	return msg
 }
 
+// nilPointer is a nil pointer in an error interface: not a nil error, but most of its methods would dereference it.
+func nilPointer(e error) bool {
+	v := reflect.ValueOf(e)
+	return v.Kind() == reflect.Pointer && v.IsNil()
+}
+
 // stackOf reads a stack an error carries itself, the way the common error packages expose it:
 // Callers() []uintptr, StackTrace() (pkg/errors), StackFrames() (go-errors), GetStackTracer() (pingcap).
 func stackOf(e error) []uintptr {
+	if nilPointer(e) {
+		return nil
+	}
 	if s, ok := e.(interface{ Callers() []uintptr }); ok {
 		return s.Callers()
 	}
@@ -193,12 +208,22 @@ func stackOf(e error) []uintptr {
 	return nil
 }
 
-var mainModule = func() string {
-	if info, ok := debug.ReadBuildInfo(); ok {
-		return info.Main.Path
+var mainModule, depModules = func() (string, []string) {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "", nil
 	}
-	return ""
+	var deps []string
+	for _, d := range info.Deps {
+		deps = append(deps, d.Path)
+	}
+	return info.Main.Path, deps
 }()
+
+// within says pkg is the module path or a package in it.
+func within(pkg, module string) bool {
+	return pkg == module || strings.HasPrefix(pkg, module+"/")
+}
 
 func ours(fn string) bool {
 	for _, p := range []string{"runtime.", "log/slog.", "github.com/tasalio/go.", "github.com/tasalio/go/", "go.uber.org/zap", "github.com/rs/zerolog"} {
@@ -240,9 +265,13 @@ func (c *Client) frame(f runtime.Frame) map[string]any {
 	if dot := strings.Index(module[slash:], "."); dot >= 0 {
 		module, function = f.Function[:slash+dot], f.Function[slash+dot+1:]
 	}
+	// The linker writes a dot in an import path's last element as %2e (gopkg.in/yaml%2ev3).
+	module = strings.ReplaceAll(module, "%2e", ".")
 	first, _, _ := strings.Cut(module, "/")
-	inApp := mainModule != "" && (module == mainModule || strings.HasPrefix(module, mainModule+"/")) || module == "main" ||
-		strings.Contains(first, ".") && !strings.Contains(f.File, "/pkg/mod/") && !strings.Contains(f.File, "/vendor/") && !strings.Contains(f.File, "@v")
+	// Under -trimpath or vendoring a dependency's file path looks like the app's own, so the build's module list decides.
+	inApp := mainModule != "" && within(module, mainModule) || module == "main" ||
+		strings.Contains(first, ".") && !slices.ContainsFunc(depModules, func(d string) bool { return within(module, d) }) &&
+			!strings.Contains(f.File, "/pkg/mod/") && !strings.Contains(f.File, "/vendor/") && !strings.Contains(f.File, "@v")
 	out := map[string]any{"file": f.File, "line": f.Line, "function": function, "module": module, "in_app": inApp}
 	if n := c.contextLines; inApp && n > 0 {
 		if src := source(f.File); f.Line > 0 && f.Line <= len(src.lines) {
@@ -372,10 +401,7 @@ func (c *Client) report(ctx context.Context, set *settings, exs []map[string]any
 		tags[k] = v
 	}
 	maps.Copy(extra, call.Context)
-	rt := ""
-	if route != nil {
-		rt = route()
-	}
+	rt := route.get()
 	if rt != "" {
 		extra["$route"] = rt
 	}

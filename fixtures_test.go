@@ -40,6 +40,7 @@ type scripted struct {
 
 type wire struct {
 	client, path string
+	url          string
 	query        map[string]string
 	header       http.Header
 	raw          string
@@ -95,7 +96,7 @@ func (m *mock) RoundTrip(req *http.Request) (*http.Response, error) {
 	for k := range req.URL.Query() {
 		q[k] = req.URL.Query().Get(k)
 	}
-	*m.sent = append(*m.sent, wire{client: m.client, path: path, query: q, header: req.Header.Clone(), raw: string(raw), body: body})
+	*m.sent = append(*m.sent, wire{client: m.client, path: path, url: req.URL.String(), query: q, header: req.Header.Clone(), raw: string(raw), body: body})
 	for i, r := range *m.script {
 		if r.Endpoint == "" || r.Endpoint == path {
 			*m.script = append((*m.script)[:i:i], (*m.script)[i+1:]...)
@@ -243,7 +244,7 @@ func uses(steps []step, do string) bool {
 	return false
 }
 
-var capabilities = map[string]bool{"common": true, "server": true, "otlp": true, "heartbeats": true, "config": true}
+var capabilities = map[string]bool{"common": true, "server": true, "otlp": true, "heartbeats": true, "config": true, "propagation": true}
 
 func skipped(t *testing.T) map[string]string {
 	var spec struct{ Skipped map[string]string }
@@ -879,6 +880,9 @@ func (r *run) step(ctx context.Context, s step) (out any, next context.Context, 
 	case "hostFetch":
 		target := &mock{client: "host", script: &[]scripted{}, sent: &r.host}
 		req, _ := http.NewRequestWithContext(ctx, "GET", str(arg(args, 0)), nil)
+		for k, v := range anyMap(arg(args, 1)) {
+			req.Header.Set(k, str(v))
+		}
 		if res, err := (&http.Client{Transport: c.RoundTripper(target)}).Do(req); err == nil {
 			res.Body.Close()
 		}
@@ -1218,7 +1222,7 @@ func (r *run) check(expect map[string]any) {
 		h := anyMap(h)
 		found := false
 		for _, w := range r.host {
-			if w.path != "" && strings.HasPrefix(str(h["url"]), "https://") && strings.HasSuffix(str(h["url"]), w.path) {
+			if w.url == str(h["url"]) {
 				ok := true
 				for k, v := range anyMap(h["headers"]) {
 					ok = ok && match(v, w.header.Get(k), labels)

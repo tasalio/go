@@ -68,3 +68,23 @@ func TestRouteSpanPanicAndReturnedErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestAPanicIsSentBeforeItLeavesTheMiddleware(t *testing.T) {
+	rt := &record{sent: map[string]string{}}
+	c := tasalio.New(tasalio.Options{Key: "tsl_sk_x", Host: "https://ingest.test", Transport: rt, FlushIntervalMs: 600000})
+	defer c.Close(0)
+	var sentFirst bool
+	app := fiber.New()
+	app.Use(recover.New(recover.Config{EnableStackTrace: true, StackTraceHandler: func(*fiber.Ctx, any) {
+		rt.mu.Lock()
+		sentFirst = strings.Contains(rt.sent["/v1/errors"], "unrecovered boom")
+		rt.mu.Unlock()
+	}}), New(c))
+	app.Get("/", func(*fiber.Ctx) error { panic("unrecovered boom") })
+	if _, err := app.Test(httptest.NewRequest("GET", "/", nil)); err != nil {
+		t.Fatal(err)
+	}
+	if !sentFirst {
+		t.Error("the panic was still queued when it left the middleware; with no recover middleware the process ends there")
+	}
+}

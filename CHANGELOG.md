@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+Implements SDK spec 1.6.0.
+
+### Behaviour
+
+- Events carry the `trace_id` and `span_id` of the request or job they were made in.
+- Outgoing requests: a `traceparent` the app set under any case of its name is kept; the app's `baggage` keeps its members and gains `tasalio.*` once; no identity sends no `baggage`; a URL target matches only up to a `/`, `:`, `?` or `#` after it, never a longer host.
+- New `Inject(ctx)` and `ScopeFromHeaders(ctx, headers)` carry a unit's trace and identity into a job or message.
+- OTLP: a `403` holds logs and spans for an hour and stops nothing else.
+- Redaction: `url_userinfo` covers an empty user and an `@` in the password; letters-only `Basic` credentials are filtered.
+- `HandleSignals` installs no handler outside unix, and never calls `os.Exit`.
+- zerolog: `tasaliozerolog.Hook()` adds the trace and identity of a line's `Ctx(ctx)` as fields, and the writer links such a line, and its error, to that request. It needs this core release.
+
+### Fixes
+
+- A background flush cut by its deadline halves the batch and backs off instead of resending it in full.
+- An error keeps the headers its request came with, while the app changes them on another goroutine.
+- Gin, Echo and Fiber: a record made after the request ended keeps its route, not that of the request the framework reused the context for.
+- Each request body has its own buffer: net/http could still be reading the last one.
+- `StartHeartbeat` after `Stop` starts a new heartbeat; `Init` after `Close` builds a new client.
+- A typed nil error is reported as its type with the value `<nil>`.
+- `in_app` follows the build's module list, so `-trimpath` and vendored dependencies are not taken for the app; `gopkg.in/x.v3` names read right.
+- zap flushes after a Fatal or Panic entry and `Sync` waits at most 2 s; zerolog's writer flushes when Fatal closes it; a fatal log line is `fatal`.
+- Fiber flushes a panic before passing it on, since fasthttp recovers none.
+- The SDK's memory of what it already logged is bounded.
+
 ## 0.3.1
 
 ### Behaviour

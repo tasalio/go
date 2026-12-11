@@ -2,7 +2,7 @@
 
 package tasalio
 
-import "os"
+// Without POSIX signals there is no way to end as the signal would have, so no handler is installed.
+func watchSignals(*Client) {}
 
-// raise ends the process as an unhandled Ctrl+C does on Windows: STATUS_CONTROL_C_EXIT.
-func raise(os.Signal) { os.Exit(-1073741510) }
+func unwatchSignals(*Client) {}

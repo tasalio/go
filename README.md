@@ -120,10 +120,10 @@ Every middleware gives each request a fresh scope from its `traceparent`, `bagga
 ```go
 slog.SetDefault(slog.New(tasalio.SlogHandler(existingHandler)))   // nil sends to Tasalio only
 logger := zap.New(zapcore.NewTee(core, tasaliozap.Core()))          // github.com/tasalio/go/zap
-logger := zerolog.New(zerolog.MultiLevelWriter(os.Stderr, tasaliozerolog.Writer())) // github.com/tasalio/go/zerolog
+logger := zerolog.New(zerolog.MultiLevelWriter(os.Stderr, tasaliozerolog.Writer())).Hook(tasaliozerolog.Hook()) // github.com/tasalio/go/zerolog
 ```
 
-Records at `LogLevel` (default Info) and above are sent, at most `MaxLogsPerSecond` of them (1,000, with a burst of ten times that); the rest are dropped and counted. `LogLevel: tasalio.LevelOff` sends none. An Error record that carries an `error` attribute (`slog.Error("charge failed", "err", err)`) is also sent as an error, once. Use the `…Context` slog methods so a record links to its request. zap takes a context as a field, `zap.Any("ctx", ctx)`. zerolog hands writers no context, so its records carry no trace or person.
+Records at `LogLevel` (default Info) and above are sent, at most `MaxLogsPerSecond` of them (1,000, with a burst of ten times that); the rest are dropped and counted. `LogLevel: tasalio.LevelOff` sends none. An Error record that carries an `error` attribute (`slog.Error("charge failed", "err", err)`) is also sent as an error, once. Use the `…Context` slog methods so a record links to its request. zap takes a context as a field, `zap.Any("ctx", ctx)`. zerolog shows a context only to hooks: give it with `log.Info().Ctx(ctx)` and `tasaliozerolog.Hook()` adds its `trace_id`, `span_id`, `user.id`, `device.id` and `session.id` to the line, which links it. The fields are on the line itself, so every writer of that logger shows them, `os.Stderr` included: drop the hook if your other log sinks must not hold user ids, and rename your own `trace_id` field if you log one.
 
 ### OpenTelemetry
 
@@ -150,6 +150,8 @@ tasalio.Register(ctx, map[string]any{"$account": org})  // events only
 err := tasalio.StartSpan(ctx, "load cart", func(ctx context.Context) error { return load(ctx) })
 
 client := &http.Client{Transport: tasalio.RoundTripper(nil)} // CLIENT spans; traceparent to TracePropagationTargets
+headers := tasalio.Inject(ctx)                                 // queue these with a job; the worker runs it in
+ctx = tasalio.ScopeFromHeaders(context.Background(), headers)  // the same trace, device and session
 
 defer tasalio.Recover(ctx)                              // report a panic, then let it continue
 tasalio.Go(ctx, func(ctx context.Context) { work(ctx) }) // a goroutine whose panic is reported first
@@ -223,7 +225,7 @@ w.AddFunc("0 3 * * *", SyncOrders) // checks in as sync-orders under HeartbeatsA
 | `MaxBatchSize` | | 1000, and 50 errors | Records in one request. Halved after a timeout or a reset, back after an accepted request |
 | `RequestTimeoutMs` | | 10000 | One deadline for a whole request: resolving the name, connecting, compressing, the upload and the whole answer |
 | `ShutdownTimeoutMs` | | 2000 | The whole budget of `Close`, and of the flush on a signal |
-| `HandleSignals` | `TASALIO_HANDLE_SIGNALS` | true | `*bool`. Flush on `SIGTERM` and `SIGINT`, then let the signal act. Set false in a program with its own signal handling |
+| `HandleSignals` | `TASALIO_HANDLE_SIGNALS` | true | `*bool`. Flush on `SIGTERM` and `SIGINT`, then let the signal act. Set false in a program with its own signal handling. Outside unix no handler is installed |
 | `Heartbeats` | `TASALIO_HEARTBEATS` | on; off in development | `HeartbeatsOn`, `HeartbeatsOff` or `HeartbeatsAll` (`true`, `false` or `all`). Off by default when `Environment` is `development`, `dev`, `local`, `test` or `testing`; `HeartbeatsAll` also checks in every job a scheduler integration runs, and is off there too |
 | `SendDefaultPii` | | false | true sends every request header, the visitor's address headers included (`X-Forwarded-For`, `X-Real-Ip`, `Forwarded`). A header named like a secret still reads `[Filtered]` |
 | `RedactedKeys` | | | Added to the built-in list: words matched as whole words (`user_token`, `X-Api-Key`, `AWSSecretKey`), or a `/pattern/i` matched anywhere in the key |

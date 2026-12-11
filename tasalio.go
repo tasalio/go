@@ -23,7 +23,7 @@ const Version = "0.3.1"
 
 const (
 	lib         = "tasalio-go"
-	specVersion = "1.5.0"
+	specVersion = "1.6.0"
 	userAgent   = lib + "/" + Version
 )
 
@@ -52,7 +52,7 @@ type Options struct {
 	RequestTimeoutMs  int // One deadline for a whole request. Default 10000
 	ShutdownTimeoutMs int // Default 2000
 
-	HandleSignals *bool         // TASALIO_HANDLE_SIGNALS. Flush on SIGTERM and SIGINT, then end as the signal would have. Default true
+	HandleSignals *bool         // TASALIO_HANDLE_SIGNALS. Flush on SIGTERM and SIGINT, then end as the signal would have. Default true on unix; elsewhere no handler is installed
 	Heartbeats    HeartbeatMode // TASALIO_HEARTBEATS (true, false or all). Default on, and off when Environment is development, dev, local, test or testing
 
 	SendDefaultPii     bool
@@ -92,11 +92,11 @@ var (
 )
 
 // Init builds the default client the package-level functions use. A second Init
-// warns and returns the first client.
+// warns and returns the first client, unless that one was closed.
 func Init(o Options) *Client {
 	defaultMu.Lock()
 	defer defaultMu.Unlock()
-	if c := defaultClient.Load(); c != nil {
+	if c := defaultClient.Load(); c != nil && !c.closing.Load() {
 		c.warn("init", "Init was called twice; the first client is kept")
 		return c
 	}
@@ -255,6 +255,10 @@ func WithScope(ctx context.Context, fn func(context.Context) error) error {
 }
 func EnterScope(ctx context.Context) context.Context   { return Default().EnterScope(ctx) }
 func ScopeFromRequest(r *http.Request) context.Context { return Default().ScopeFromRequest(r) }
+func ScopeFromHeaders(ctx context.Context, headers map[string]string) context.Context {
+	return Default().ScopeFromHeaders(ctx, headers)
+}
+func Inject(ctx context.Context) map[string]string { return Default().Inject(ctx) }
 func CheckIn(ctx context.Context, handle, status string, opts ...CheckInOptions) {
 	Default().CheckIn(ctx, handle, status, opts...)
 }

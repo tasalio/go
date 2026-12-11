@@ -9,7 +9,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tasalio/go/internal/logscope"
 )
+
+// request is what an error of a request's unit tells of it.
+type request struct {
+	method, host, path string
+	headers            [][2]string
+}
 
 // scope is what one unit of work knows: who, where, and its trace.
 type scope struct {
@@ -22,8 +30,8 @@ type scope struct {
 
 	traceID, parentID, rootID string
 	sampled                   bool
-	req                       *http.Request
-	route                     func() string
+	req                       *request
+	route                     *routeRef
 }
 
 type scopeKey struct{ c *Client }
@@ -143,6 +151,69 @@ func (c *Client) ScopeFromRequest(r *http.Request) context.Context {
 		return ctx
 	}
 	defer c.guard("ScopeFromRequest")
+	s := c.adopt(r)
+	s.req = c.snapshot(r)
+	return context.WithValue(ctx, scopeKey{c}, s)
+}
+
+// ScopeFromHeaders starts a fresh unit of work, such as a job, that continues the trace and identity
+// Inject wrote into headers where it was queued.
+func (c *Client) ScopeFromHeaders(ctx context.Context, headers map[string]string) context.Context {
+	ctx = ctxOr(ctx)
+	if c.inert {
+		return ctx
+	}
+	defer c.guard("ScopeFromHeaders")
+	h := http.Header{}
+	for k, v := range headers {
+		h.Add(k, v)
+	}
+	return context.WithValue(ctx, scopeKey{c}, c.adopt(&http.Request{Header: h}))
+}
+
+func init() {
+	logscope.FromIDs = func(c any, ctx context.Context, traceID, spanID, userID, deviceID, sessionID string) context.Context {
+		return c.(*Client).scopeFromIDs(ctx, traceID, spanID, userID, deviceID, sessionID)
+	}
+}
+
+// scopeFromIDs is the unit of work a log line names in its trace_id, span_id, user.id, device.id and
+// session.id fields, for a logger that carries them as fields rather than in a context, such as zerolog.
+func (c *Client) scopeFromIDs(ctx context.Context, traceID, spanID, userID, deviceID, sessionID string) context.Context {
+	ctx = ctxOr(ctx)
+	traceID, spanID = strings.ToLower(traceID), strings.ToLower(spanID)
+	if c.inert || !isHex(traceID, 32) {
+		return ctx
+	}
+	defer c.guard("scopeFromIDs")
+	s := c.fresh(traceID, "", nil)
+	if isHex(spanID, 16) {
+		s.rootID = spanID
+	}
+	s.user, s.device, s.session = validID(userID), validID(deviceID), validID(sessionID)
+	return context.WithValue(ctx, scopeKey{c}, s)
+}
+
+// Inject is the trace and identity of ctx's unit of work as traceparent and baggage, for a job or
+// message to carry to ScopeFromHeaders.
+func (c *Client) Inject(ctx context.Context) map[string]string {
+	out := map[string]string{}
+	if c.inert {
+		return out
+	}
+	defer c.guard("Inject")
+	trace, span, sampled := c.traceOf(ctx)
+	if trace == "" {
+		return out
+	}
+	out["traceparent"] = "00-" + trace + "-" + span + map[bool]string{true: "-01", false: "-00"}[sampled]
+	if bag := c.baggage(ctx, nil); bag != "" {
+		out["baggage"] = bag
+	}
+	return out
+}
+
+func (c *Client) adopt(r *http.Request) *scope {
 	trace, parent, sampled := parseTraceparent(r.Header.Get("traceparent"))
 	s := c.fresh(trace, parent, sampled)
 	bag := parseBaggage(r.Header.Values("baggage"))
@@ -161,8 +232,7 @@ func (c *Client) ScopeFromRequest(r *http.Request) context.Context {
 	if session != "" {
 		s.session = validID(session)
 	}
-	s.req = r
-	return context.WithValue(ctx, scopeKey{c}, s)
+	return s
 }
 
 func cookie(r *http.Request, name string) string {

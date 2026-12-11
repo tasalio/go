@@ -272,6 +272,8 @@ type Heartbeat struct {
 	stop         chan struct{}
 	once         sync.Once
 	used, ticked atomic.Bool
+	c            *Client
+	handle       string
 }
 
 // Tick says the worker's loop is alive. Once it has been called, a ping goes only when there was a
@@ -286,14 +288,23 @@ func (h *Heartbeat) Tick() {
 // Stop ends the pings.
 func (h *Heartbeat) Stop() {
 	if h != nil {
-		h.once.Do(func() { close(h.stop) })
+		h.once.Do(func() {
+			close(h.stop)
+			if h.c != nil {
+				h.c.mu.Lock()
+				if h.c.workers[h.handle] == h {
+					delete(h.c.workers, h.handle)
+				}
+				h.c.mu.Unlock()
+			}
+		})
 	}
 }
 
 // StartHeartbeat is for a worker that runs for good: it checks in ok now and every Interval, until
 // Stop or Close. A second call with the same handle returns the same heartbeat.
 func (c *Client) StartHeartbeat(handle string, opts ...CheckInOptions) *Heartbeat {
-	h := &Heartbeat{stop: make(chan struct{})}
+	h := &Heartbeat{stop: make(chan struct{}), c: c, handle: handle}
 	if c.now() == nil || !c.beats {
 		return h
 	}

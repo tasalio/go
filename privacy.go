@@ -15,31 +15,43 @@ var (
 	addressHeader   = regexp.MustCompile(`forwarded|(^|-)ip(v6)?$|remote-addr`)
 )
 
-// request is an error's request block (spec section 19.4): the route or the reduced path, and the headers
-// that may be sent: the seven safe ones and RequestHeaders, or all of them with SendDefaultPii.
-func (c *Client) request(r *http.Request, route string) map[string]any {
-	headers := map[string]any{}
+// snapshot is what an error may tell of r, copied when the request starts: the app may change its
+// headers while another goroutine reports. Headers are the seven safe ones and RequestHeaders, or all
+// of them with SendDefaultPii.
+func (c *Client) snapshot(r *http.Request) *request {
+	out := &request{method: r.Method, host: r.Host}
+	if r.URL != nil {
+		out.path = r.URL.Path
+	}
 	for k, v := range r.Header {
-		name := strings.ToLower(k)
+		named := func(s string) bool { return strings.EqualFold(s, k) }
+		if c.o.SendDefaultPii || slices.ContainsFunc(safeHeaders, named) || slices.ContainsFunc(c.headers, named) && !addressHeader.MatchString(strings.ToLower(k)) {
+			out.headers = append(out.headers, [2]string{k, strings.Join(v, ", ")})
+		}
+	}
+	return out
+}
+
+// request is an error's request block (spec section 19.4): the route or the reduced path, and the headers.
+func (c *Client) request(r *request, route string) map[string]any {
+	headers := make(map[string]any, len(r.headers)+1)
+	for _, h := range r.headers {
 		if len(headers) == 50 {
 			break
 		}
-		if !c.o.SendDefaultPii && (addressHeader.MatchString(name) || !slices.Contains(safeHeaders, name) && !slices.Contains(c.headers, name)) {
-			continue
-		}
-		if value := strings.Join(v, ", "); name == "referer" {
-			headers[k] = reduceURL(value)
+		if strings.EqualFold(h[0], "referer") {
+			headers[h[0]] = reduceURL(h[1])
 		} else {
-			headers[k] = value
+			headers[h[0]] = h[1]
 		}
 	}
-	if r.Host != "" {
-		headers["Host"] = r.Host
+	if r.host != "" {
+		headers["Host"] = r.host
 	}
-	if route == "" && r.URL != nil {
-		route = reducePath(r.URL.Path)
+	if route == "" {
+		route = reducePath(r.path)
 	}
-	return map[string]any{"method": r.Method, "url": route, "headers": headers}
+	return map[string]any{"method": r.method, "url": route, "headers": headers}
 }
 
 // request filters the headers named like secrets, whichever list let them in.

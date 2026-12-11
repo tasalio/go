@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // valuePattern is one entry of contracts/redact-patterns.json.
@@ -81,7 +82,11 @@ func passes(check, s string, m []int) bool {
 	case "":
 		return true
 	case "credential":
-		return len(m) >= 6 && m[4] >= 0 && strings.ContainsAny(s[m[4]:m[5]], "0123456789._~+/=-")
+		if len(m) < 6 || m[4] < 0 {
+			return false
+		}
+		g := s[m[4]:m[5]]
+		return strings.ContainsAny(g, "0123456789._~+/=-") || strings.ContainsFunc(g[1:], unicode.IsUpper) && strings.ContainsFunc(g, unicode.IsLower)
 	case "luhn":
 		if m[0] >= 2 && s[m[0]-1] == '.' && digit(s[m[0]-2]) || m[1]+1 < len(s) && s[m[1]] == '.' && digit(s[m[1]+1]) {
 			return false

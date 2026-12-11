@@ -1,3 +1,5 @@
+//go:build unix
+
 package tasalio
 
 import (
@@ -42,7 +44,9 @@ func watchSignals(c *Client) {
 			wg.Wait()
 			// With our channel gone the signal does again what it did before Init: by default it ends the process.
 			signal.Stop(ch)
-			raise(sig)
+			if s, ok := sig.(syscall.Signal); ok {
+				_ = syscall.Kill(syscall.Getpid(), s)
+			}
 		}
 	}()
 }

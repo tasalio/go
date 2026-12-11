@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tasalio/go/internal/selftest"
@@ -340,14 +341,7 @@ func (c *Client) Serve(r *http.Request, route func() string, next func(*http.Req
 		defer c.guard("Serve")
 		ctx = c.ScopeFromRequest(r)
 		s := c.scope(ctx)
-		safe := func() (out string) {
-			defer func() { _ = recover() }()
-			if route != nil {
-				out = route()
-			}
-			return out
-		}
-		s.route = safe
+		s.route = &routeRef{fn: route}
 		if holdsFold(r.UserAgent(), bots...) {
 			s.sampled = false
 		}
@@ -376,7 +370,7 @@ func (c *Client) Serve(r *http.Request, route func() string, next func(*http.Req
 				status = 200
 			}
 			sp.name = r.Method
-			if rt := c.scope(ctx).route(); rt != "" {
+			if rt := c.scope(ctx).route.end(); rt != "" {
 				sp.name += " " + rt
 				sp.attrs["http.route"], sp.attrs["url.path"] = rt, rt
 			}
@@ -395,22 +389,50 @@ func (c *Client) Serve(r *http.Request, route func() string, next func(*http.Req
 // nest runs a request a Serve further out already covers, as when Middleware wraps a router
 // that has its own adapter: that Serve keeps the span and the panic, and takes this route when it has one.
 func (c *Client) nest(r *http.Request, route func() string, next func(*http.Request) int) {
-	if s := c.scope(r.Context()); route != nil {
-		func() {
-			defer c.guard("Serve")
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			outer := s.route
-			s.route = func() (out string) {
-				defer func() { _ = recover() }()
-				if out = route(); out == "" && outer != nil {
-					out = outer()
-				}
+	if ref := c.scope(r.Context()).route; route != nil && ref != nil {
+		ref.mu.Lock()
+		outer := ref.fn
+		ref.fn = func() string {
+			if out := route(); out != "" || outer == nil {
 				return out
 			}
-		}()
+			return outer()
+		}
+		ref.mu.Unlock()
 	}
 	next(r)
+}
+
+// routeRef is a request's route, shared by every fork of its scope. Frameworks pool their request
+// contexts, so the framework is asked only until the request ends; after that the last answer stands.
+type routeRef struct {
+	mu   sync.Mutex
+	fn   func() string
+	done bool
+	last string
+}
+
+func (r *routeRef) get() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.done && r.fn != nil {
+		func() {
+			defer func() { _ = recover() }()
+			r.last = r.fn()
+		}()
+	}
+	return r.last
+}
+
+func (r *routeRef) end() string {
+	v := r.get()
+	r.mu.Lock()
+	r.done = true
+	r.mu.Unlock()
+	return v
 }
 
 func host(hostport string) string {
@@ -494,10 +516,11 @@ func (t *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 			if sp.recording {
 				flags = "01"
 			}
-			if req.Header.Get("traceparent") == "" {
+			if len(values(req.Header, "traceparent")) == 0 {
 				req.Header.Set("traceparent", "00-"+sp.traceID+"-"+sp.spanID+"-"+flags)
 			}
-			if bag := c.baggage(ctx); bag != "" && req.Header.Get("baggage") == "" {
+			if bag := c.baggage(ctx, values(req.Header, "baggage")); bag != "" {
+				delete(req.Header, "baggage")
 				req.Header.Set("baggage", bag)
 			}
 		}
@@ -537,7 +560,7 @@ func (c *Client) propagates(full, hostname string) bool {
 			continue
 		}
 		if strings.Contains(t, "://") {
-			if strings.HasPrefix(full, t) {
+			if rest, ok := strings.CutPrefix(full, t); ok && (rest == "" || strings.HasSuffix(t, "/") || strings.ContainsRune("/:?#", rune(rest[0]))) {
 				return true
 			}
 		} else if hostname == t || strings.HasSuffix(hostname, "."+t) {
@@ -547,9 +570,25 @@ func (c *Client) propagates(full, hostname string) bool {
 	return false
 }
 
-func (c *Client) baggage(ctx context.Context) string {
+// values reads a header under its canonical name and the lowercase one an app may have set on the map itself.
+func values(h http.Header, lower string) []string {
+	return slices.Concat(h.Values(lower), h[lower])
+}
+
+// baggage is the app's own baggage with the identity's tasalio.* members in place of any it had, or "" with no identity.
+func (c *Client) baggage(ctx context.Context, app []string) string {
 	_, d, s := c.Identity(ctx)
+	if d == "" && s == "" {
+		return ""
+	}
 	var parts []string
+	for _, v := range app {
+		for _, m := range strings.Split(v, ",") {
+			if m = strings.TrimSpace(m); m != "" && !strings.HasPrefix(m, "tasalio.") {
+				parts = append(parts, m)
+			}
+		}
+	}
 	if d != "" {
 		parts = append(parts, "tasalio.device_id="+escape(d))
 	}
@@ -811,8 +850,12 @@ func (c *Client) logRecord(ctx context.Context, r slog.Record, pre []slog.Attr, 
 		if at.IsZero() {
 			at = time.Now()
 		}
+		text := strings.ToLower(r.Level.String())
+		if r.Level >= slog.LevelError+4 {
+			text = "fatal"
+		}
 		item := map[string]any{"timeUnixNano": strconv.FormatInt(at.UnixNano(), 10), "observedTimeUnixNano": strconv.FormatInt(time.Now().UnixNano(), 10),
-			"severityNumber": min(24, max(1, int(r.Level)+9)), "severityText": strings.ToLower(r.Level.String()), "body": body, "attributes": attrs}
+			"severityNumber": min(24, max(1, int(r.Level)+9)), "severityText": text, "body": body, "attributes": attrs}
 		trace, spanID, _ := c.traceOf(ctx)
 		put(item, "traceId", trace)
 		put(item, "spanId", spanID)

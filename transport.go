@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,11 +62,12 @@ type sender struct {
 	initMs                              float64
 	costAt                              time.Time
 
-	// Used by one flush at a time, under gate.
-	raw, packed bytes.Buffer
-	zip         *gzip.Writer
-	context     []byte
-	resource    []byte
+	// Used by one flush at a time, under gate. raw never reaches the transport, which may still be
+	// reading a body after RoundTrip returns: each request is sent from bytes of its own.
+	raw      bytes.Buffer
+	zip      *gzip.Writer
+	context  []byte
+	resource []byte
 }
 
 func newSender(c *Client) *sender {
@@ -476,18 +478,18 @@ func (s *sender) post(ctx context.Context, path string, body []byte) (status int
 		s.requests, s.bytesRaw, s.bytesSent = s.requests+1, s.bytesRaw+plain, s.bytesSent+len(body)
 		s.mu.Unlock()
 	}()
-	if len(body) > 1024 && !s.plain {
-		if s.packed.Reset(); s.packed.Cap() > 1<<20 {
-			s.packed = bytes.Buffer{}
-		}
+	if len(body) <= 1024 || s.plain {
+		body = bytes.Clone(body)
+	} else {
+		packed := bytes.NewBuffer(make([]byte, 0, len(body)/4))
 		if s.zip == nil {
-			s.zip = gzip.NewWriter(&s.packed)
+			s.zip = gzip.NewWriter(packed)
 		} else {
-			s.zip.Reset(&s.packed)
+			s.zip.Reset(packed)
 		}
 		s.zip.Write(body)
 		s.zip.Close()
-		body = s.packed.Bytes()
+		body = packed.Bytes()
 		header.Set("Content-Encoding", "gzip")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.c.host+path, bytes.NewReader(body))
@@ -557,10 +559,14 @@ func decide(cats []string, status int, resp map[string]any, h http.Header) decis
 	}
 	d := decision{code: code, cats: cats}
 	_, enveloped := resp["error"]
+	html := strings.HasPrefix(strings.ToLower(strings.TrimSpace(h.Get("Content-Type"))), "text/html")
 	switch {
 	case status >= 300 && status < 400:
 		d.action = "shutdown"
-	case strings.HasPrefix(strings.ToLower(strings.TrimSpace(h.Get("Content-Type"))), "text/html"), (status == 401 || status == 403) && !enveloped:
+	case status == 403 && !html && (slices.Contains(cats, "log") || slices.Contains(cats, "span")):
+		// OTLP refuses with 403 for the monthly caps, a full disk and a key without the otlp scope, all of which can end.
+		d.action, d.wait, d.cats = "hold", longest, []string{"log", "span"}
+	case html, (status == 401 || status == 403) && !enveloped:
 		// Ingest never answers HTML, and refuses a key only in its own JSON: this is a portal or a proxy.
 		d.action, d.network = "retry", true
 	case status >= 200 && status < 300:
@@ -611,7 +617,8 @@ func (s *sender) send(ctx context.Context, l *lane, chunk []*entry) (out outcome
 	body, taken := s.body(l, chunk)
 	for attempt := 0; ; attempt++ {
 		status, resp, h, cut := s.post(ctx, l.path, body)
-		if status == 0 && ctx.Err() != nil {
+		// Close giving up is not the request's failure; a flush's own deadline cutting it is.
+		if status == 0 && errors.Is(ctx.Err(), context.Canceled) {
 			return wait, false
 		}
 		d := decide(l.cats, status, resp, h)

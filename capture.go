@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	fnv1a "hash/fnv"
@@ -110,12 +111,19 @@ func newID(n int) string {
 }
 
 func uuid() string {
-	b := make([]byte, 16)
+	var b [16]byte
 	for i := range b {
 		b[i] = byte(rand.Uint32())
 	}
 	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+	var out [36]byte
+	hex.Encode(out[:], b[:4])
+	hex.Encode(out[9:], b[4:6])
+	hex.Encode(out[14:], b[6:8])
+	hex.Encode(out[19:], b[8:10])
+	hex.Encode(out[24:], b[10:])
+	out[8], out[13], out[18], out[23] = '-', '-', '-', '-'
+	return string(out[:])
 }
 
 // stamp is at, or now, as the wire wants it.
@@ -155,7 +163,7 @@ func (c *Client) scrub(redact bool) *scrubber { return &scrubber{c: c, redact: r
 
 // plain is a string no pattern runs on: a name, an id, a type.
 func plain(v any, limit int) any {
-	if s, ok := v.(string); ok {
+	if s, ok := v.(string); ok && (len(s) > limit || !utf8.ValidString(s)) {
 		return clip(s, limit)
 	}
 	return v
@@ -385,7 +393,7 @@ func (s *scrubber) event(in map[string]any) map[string]any {
 	out := make(map[string]any, len(in))
 	for k, v := range in {
 		switch k {
-		case "name", "event_id", "timestamp", "user_id", "device_id", "session_id":
+		case "name", "event_id", "timestamp", "user_id", "device_id", "session_id", "trace_id", "span_id":
 			out[k] = plain(v, 255)
 		case "payload":
 			payload, _ := s.value(v, 255, 1).(map[string]any)
@@ -498,13 +506,16 @@ func (c *Client) Track(ctx context.Context, name string, props map[string]any, c
 	route := s.route
 	s.mu.Unlock()
 	maps.Copy(payload, props)
-	if route != nil && route() != "" {
-		payload["$route"] = route()
+	if rt := route.get(); rt != "" {
+		payload["$route"] = rt
 	}
 	item := map[string]any{"name": name, "event_id": c.eventID(cl), "timestamp": stamp(cl.Timestamp), "payload": payload}
 	put(item, "user_id", user)
 	put(item, "device_id", device)
 	put(item, "session_id", session)
+	trace, span, _ := c.traceOf(ctx)
+	put(item, "trace_id", trace)
+	put(item, "span_id", span)
 	if item = c.finish(item, c.o.BeforeTrack, "BeforeTrack", "event", (*scrubber).event); item == nil {
 		return
 	}

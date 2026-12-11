@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	tasalio "github.com/tasalio/go"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 type record map[string]string
@@ -55,5 +57,39 @@ func TestLevelOffSendsNoLogs(t *testing.T) {
 	c.Flush(0)
 	if sent["/v1/logs"] != "" {
 		t.Errorf("LogLevel off sent %s", sent["/v1/logs"])
+	}
+}
+
+func TestFatalIsSentBeforeZapExits(t *testing.T) {
+	sent := record{}
+	c := tasalio.New(tasalio.Options{Key: "tsl_sk_x", Host: "https://ingest.test", Transport: sent, FlushIntervalMs: 600000})
+	defer c.Close(0)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		zap.New(Core(c), zap.WithFatalHook(zapcore.WriteThenGoexit)).Fatal("ledger gone")
+	}()
+	<-done
+	if !strings.Contains(sent["/v1/logs"], "ledger gone") {
+		t.Errorf("the fatal line was not sent before exit: %s", sent["/v1/logs"])
+	}
+}
+
+type hang struct{}
+
+func (hang) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+func TestSyncNeverWaitsTheRequestTimeout(t *testing.T) {
+	c := tasalio.New(tasalio.Options{Key: "tsl_sk_x", Host: "https://ingest.test", Transport: hang{}, FlushIntervalMs: 600000, HandleSignals: tasalio.Ptr(false)})
+	defer c.Close(time.Millisecond)
+	log := zap.New(Core(c))
+	log.Info("queued")
+	began := time.Now()
+	log.Sync()
+	if took := time.Since(began); took > 5*time.Second {
+		t.Errorf("Sync took %v against an ingest that never answers", took)
 	}
 }

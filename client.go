@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -276,6 +277,12 @@ func (c *Client) say(level slog.Level, cause, msg string) {
 	if ok && time.Since(last) < time.Minute {
 		c.mu.Unlock()
 		return
+	}
+	if len(c.logged) >= 1000 {
+		maps.DeleteFunc(c.logged, func(_ string, at time.Time) bool { return time.Since(at) >= time.Minute })
+		if len(c.logged) >= 1000 {
+			clear(c.logged)
+		}
 	}
 	c.logged[cause] = time.Now()
 	c.mu.Unlock()

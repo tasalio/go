@@ -12,10 +12,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"reflect"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -217,10 +217,10 @@ func TestPrivacy(t *testing.T) {
 					}
 					return l
 				}
-				sent := c.scrub(true).request(c.request(r, "")).(map[string]any)
+				sent := c.scrub(true).request(c.request(c.snapshot(r), "")).(map[string]any)
 				got, out = lower(sent["headers"].(map[string]any)), lower(out.(map[string]any))
 			case "path":
-				got = (&Client{}).request(&http.Request{URL: &url.URL{Path: in.(string)}}, "")["url"]
+				got = (&Client{}).request(&request{path: in.(string)}, "")["url"]
 			default:
 				got = reduceURL(in.(string))
 			}
@@ -644,4 +644,262 @@ func TestARefusedConnectionKeepsTheBatchSize(t *testing.T) {
 	if c.Flush(0) || c.q.batch.limit != 8 {
 		t.Errorf("after a refused connection the batch is %d records, want 8: nothing was under way to time out", c.q.batch.limit)
 	}
+}
+
+func TestTheSpecVersionSentIsTheVendoredOne(t *testing.T) {
+	b, err := os.ReadFile("spec/VERSION")
+	if err != nil || strings.TrimSpace(string(b)) != specVersion {
+		t.Errorf("$spec is %s, the vendored spec is %s", specVersion, b)
+	}
+}
+
+// errorsSent are the /v1/errors items sent so far.
+func errorsSent(sent *[]wire) []map[string]any {
+	var out []map[string]any
+	for _, w := range *sent {
+		for _, e := range anyList(anyMap(w.body)["errors"]) {
+			out = append(out, anyMap(e))
+		}
+	}
+	return out
+}
+
+func TestABackgroundFlushCutByItsDeadlineHalvesTheBatch(t *testing.T) {
+	c, _ := scripted1(t, Options{MaxBatchSize: 8, FlushAt: 1 << 30, ShutdownTimeoutMs: 50}, scripted{Status: 0, DelayMs: 10000})
+	for range 8 {
+		c.Track(context.Background(), "e", nil)
+	}
+	c.q.background(false)
+	if c.q.batch.limit != 4 {
+		t.Errorf("after a background request cut by its deadline the batch is %d records, want 4", c.q.batch.limit)
+	}
+}
+
+func TestAnErrorKeepsTheHeadersTheRequestCameWith(t *testing.T) {
+	c, sent := scripted1(t, Options{RequestHeaders: []string{"x-team"}})
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("X-Team", "checkout")
+	ctx := c.ScopeFromRequest(r)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			r.Header.Set("X-Team", "billing")
+		}
+	}()
+	c.CaptureException(ctx, errors.New("boom"))
+	<-done
+	c.Flush(0)
+	if got := anyMap(anyMap(errorsSent(sent)[0]["request"])["headers"])["X-Team"]; got != "checkout" {
+		t.Errorf("the error's request carries X-Team %v, want the incoming checkout", got)
+	}
+}
+
+func TestAFrameworkContextReusedAfterTheRequestLeavesItsRouteAlone(t *testing.T) {
+	c, sent := scripted1(t, Options{})
+	route := "/orders/:id"
+	var late context.Context
+	c.Serve(httptest.NewRequest("GET", "/orders/7", nil), func() string { return route }, func(r *http.Request) int {
+		late = r.Context()
+		return 200
+	})
+	route = "/another/request"
+	c.WithScope(late, func(ctx context.Context) error { c.CaptureException(ctx, errors.New("later")); return nil })
+	c.Flush(0)
+	if got := anyMap(errorsSent(sent)[0]["context"])["$route"]; got != "/orders/:id" {
+		t.Errorf("an error after the request names the route %v, want /orders/:id", got)
+	}
+}
+
+func TestABodyStaysIntactWhileTheTransportStillReadsIt(t *testing.T) {
+	var first io.Reader
+	var got []byte
+	c := New(Options{Key: "tsl_sk_x", Host: "https://ingest.test", HandleSignals: Ptr(false), FlushIntervalMs: 600000, Logger: slog.New(slog.DiscardHandler),
+		Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/v1/batch" {
+				if first == nil {
+					first = r.Body
+				} else {
+					got, _ = io.ReadAll(first)
+				}
+			}
+			return &http.Response{StatusCode: 202, Body: io.NopCloser(strings.NewReader("{}")), Header: http.Header{}}, nil
+		})})
+	defer c.Close(time.Millisecond)
+	c.Track(context.Background(), "first_event", nil)
+	c.Flush(0)
+	c.Track(context.Background(), "other_event", nil)
+	c.Flush(0)
+	if !strings.Contains(string(got), "first_event") {
+		t.Errorf("the first request's body changed under the transport: %s", got)
+	}
+}
+
+func TestAnOTLP403HoldsLogsAndSpansAndNothingElse(t *testing.T) {
+	c, sent := scripted1(t, Options{}, scripted{Endpoint: "/v1/logs", Status: 403, Body: map[string]any{}})
+	c.Logger().Info("hello")
+	c.Track(context.Background(), "e", nil)
+	c.Flush(0)
+	c.q.mu.Lock()
+	logs, spans := time.Until(c.q.until["log"]), time.Until(c.q.until["span"])
+	stopped := c.q.stopped
+	c.q.mu.Unlock()
+	if stopped || logs < 59*time.Minute || spans < 59*time.Minute {
+		t.Errorf("after an OTLP 403: stopped %v, logs held %v, spans held %v; want an hour's hold of both and no stop", stopped, logs, spans)
+	}
+	events := 0
+	for _, w := range *sent {
+		if w.path == "/v1/batch" {
+			events++
+		}
+	}
+	if events != 1 {
+		t.Errorf("%d event requests after an OTLP 403, want 1", events)
+	}
+}
+
+func TestAPublishableKeySendsNoOTLP(t *testing.T) {
+	sent := &[]wire{}
+	c := New(Options{Key: "tsl_pk_x", Host: "https://ingest.test", HandleSignals: Ptr(false), FlushIntervalMs: 600000, Logger: slog.New(slog.DiscardHandler),
+		Transport: &mock{client: "default", script: &[]scripted{}, sent: sent, config: map[string]any{}}})
+	defer c.Close(time.Millisecond)
+	ctx := c.EnterScope(context.Background())
+	c.Logger().InfoContext(ctx, "hello")
+	c.StartSpan(ctx, "work", func(context.Context) error { return nil })
+	c.Flush(0)
+	for _, w := range *sent {
+		if w.path == "/v1/logs" || w.path == "/v1/traces" {
+			t.Errorf("a publishable key sent %s", w.path)
+		}
+	}
+}
+
+func TestALaterConfigRestoresWhatAnEarlierOneTurnedDown(t *testing.T) {
+	c, _ := scripted1(t, Options{EventSampleRate: Ptr(0.5)})
+	m := c.o.Transport.(*mock)
+	m.config = map[string]any{"enabled": false, "event_sample_rate": 0.1}
+	c.loadConfig()
+	if c.now() != nil {
+		t.Fatal("enabled false left the client on")
+	}
+	m.config = map[string]any{"event_sample_rate": 0.9}
+	c.loadConfig()
+	if set := c.now(); set == nil || set.eventRate != 0.5 {
+		t.Errorf("a config lifting the restriction left %+v, want enabled with the code's rate of 0.5", set)
+	}
+}
+
+func TestAStoppedHeartbeatCanStartAgain(t *testing.T) {
+	c, _ := scripted1(t, Options{Heartbeats: HeartbeatsOn})
+	first := c.StartHeartbeat("worker")
+	first.Stop()
+	if again := c.StartHeartbeat("worker"); again == first {
+		t.Error("StartHeartbeat after Stop returned the stopped heartbeat")
+	}
+}
+
+type nilFailure struct{ why string }
+
+func (e *nilFailure) Error() string { return e.why }
+
+func TestATypedNilErrorIsReported(t *testing.T) {
+	c, sent := scripted1(t, Options{})
+	if c.CaptureException(c.EnterScope(context.Background()), (*nilFailure)(nil)) == "" {
+		t.Fatal("a nil *nilFailure in an error was dropped")
+	}
+	c.Flush(0)
+	ex := anyMap(anyList(errorsSent(sent)[0]["exceptions"])[0])
+	if ex["type"] != "*tasalio.nilFailure" || ex["value"] != "<nil>" {
+		t.Errorf("sent %v", ex)
+	}
+}
+
+func TestADependencyIsNotInAppWhateverItsFilePath(t *testing.T) {
+	saved := depModules
+	depModules = []string{"github.com/acme/lib", "gopkg.in/yaml.v3"}
+	t.Cleanup(func() { depModules = saved })
+	c, _ := scripted1(t, Options{})
+	for _, f := range []runtime.Frame{
+		{Function: "github.com/acme/lib/store.Get", File: "github.com/acme/lib/store/get.go", Line: 3},
+		{Function: "gopkg.in/yaml%2ev3.(*decoder).unmarshal", File: "gopkg.in/yaml.v3/decode.go", Line: 3},
+	} {
+		if fr := c.frame(f); fr["in_app"] != false || !strings.HasPrefix(f.File, fmt.Sprint(fr["module"])) {
+			t.Errorf("%s: in_app %v, module %v", f.Function, fr["in_app"], fr["module"])
+		}
+	}
+}
+
+func TestInitAfterCloseBuildsANewClient(t *testing.T) {
+	o := Options{Key: "tsl_sk_x", Host: "https://ingest.test", HandleSignals: Ptr(false), Transport: &mock{script: &[]scripted{}, sent: &[]wire{}, config: map[string]any{}}, Logger: slog.New(slog.DiscardHandler)}
+	first := Init(o)
+	first.Close(time.Millisecond)
+	second := Init(o)
+	t.Cleanup(func() { second.Close(time.Millisecond); defaultClient.Store(nil) })
+	if second == first {
+		t.Error("Init after Close returned the closed client")
+	}
+}
+
+func TestAJobContinuesTheTraceAndIdentityItWasQueuedWith(t *testing.T) {
+	c, sent := scripted1(t, Options{})
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	r.Header.Add("Baggage", "vendor=1")
+	r.Header.Add("Baggage", "tasalio.device_id=d1")
+	r.Header.Add("Cookie", "a=1")
+	r.Header.Add("Cookie", "tsl_ses=s1.1.2")
+	headers := c.Inject(c.ScopeFromRequest(r))
+	job := c.ScopeFromHeaders(context.Background(), headers)
+	c.CaptureException(job, errors.New("job failed"))
+	c.Flush(0)
+	e := errorsSent(sent)[0]
+	if e["trace_id"] != "4bf92f3577b34da6a3ce929d0e0e4736" || e["device_id"] != "d1" || e["session_id"] != "s1" {
+		t.Errorf("the job's error carries trace %v device %v session %v; headers %v", e["trace_id"], e["device_id"], e["session_id"], headers)
+	}
+}
+
+func TestTheLoggedCausesStayBounded(t *testing.T) {
+	c, _ := scripted1(t, Options{})
+	for i := range 3000 {
+		c.warn(strconv.Itoa(i), "x")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.logged) > 1000 {
+		t.Errorf("%d causes remembered", len(c.logged))
+	}
+}
+
+func TestOutgoingHeadersTheAppSetUnderAnyCase(t *testing.T) {
+	c, _ := scripted1(t, Options{TracePropagationTargets: []string{"https://api.test"}})
+	var got http.Header
+	rt := c.RoundTripper(roundTrip(func(r *http.Request) (*http.Response, error) {
+		got = r.Header
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	}))
+	ctx := c.ScopeFromRequest(httptest.NewRequest("GET", "/", nil))
+	req := httptest.NewRequest("GET", "https://api.test/x", nil).WithContext(ctx)
+	req.Header["traceparent"] = []string{"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}
+	rt.RoundTrip(req)
+	if n := len(got["traceparent"]) + len(got["Traceparent"]); n != 1 {
+		t.Errorf("%d traceparent headers went out, want the app's one", n)
+	}
+	if c.propagates("https://api.test.evil.io/x", "api.test.evil.io") || !c.propagates("https://api.test:8443/x", "api.test") {
+		t.Error("a URL target matched past its host, or missed its own host")
+	}
+}
+
+func TestAFatalLineIsNamedFatal(t *testing.T) {
+	c, sent := scripted1(t, Options{})
+	c.Logger().Log(context.Background(), slog.LevelError+4, "ledger gone")
+	c.Flush(0)
+	for _, w := range *sent {
+		if w.path == "/v1/logs" {
+			if !strings.Contains(w.raw, `"severityNumber":21,"severityText":"fatal"`) {
+				t.Errorf("sent %s", w.raw)
+			}
+			return
+		}
+	}
+	t.Error("no log was sent")
 }

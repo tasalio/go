@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"time"
 
 	tasalio "github.com/tasalio/go"
 	"go.uber.org/zap/zapcore"
@@ -30,12 +31,13 @@ func (c *core) Enabled(l zapcore.Level) bool {
 	return c.h.Enabled(context.Background(), slog.Level(min(int(l), 3)*4))
 }
 
-// Sync sends what is queued, since apps call it before they exit.
+// Sync sends what is queued, since apps call it before they exit, waiting no longer than the
+// default ShutdownTimeoutMs so an unreachable ingest never holds up the exit.
 func (c *core) Sync() error {
 	if c.c != nil {
-		c.c.Flush(0)
+		c.c.Flush(2 * time.Second)
 	} else {
-		tasalio.Flush(0)
+		tasalio.Flush(2 * time.Second)
 	}
 	return nil
 }
@@ -68,5 +70,10 @@ func (c *core) Write(e zapcore.Entry, fields []zapcore.Field) error {
 	for k, v := range enc.Fields {
 		r.AddAttrs(slog.Any(k, v))
 	}
-	return c.h.Handle(ctx, r)
+	err := c.h.Handle(ctx, r)
+	// zap exits or panics after a Fatal or Panic entry; its own cores sync them for the same reason.
+	if e.Level > zapcore.ErrorLevel {
+		c.Sync()
+	}
+	return err
 }

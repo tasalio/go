@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
-  "spec": "1.5.1",
+  "spec": "1.6.0",
   "lib": "tasalio-go",
   "runtimes": [
     "server"
@@ -11,7 +11,8 @@
     "otlp",
     "heartbeats",
     "scheduler",
-    "config"
+    "config",
+    "propagation"
   ],
   "skipped": {
     "the same arguments on a scope the client handed out": "Go hands out no scope object: the scope lives in context.Context and every setter is a Client method, which the case 'null in place of every argument' already runs.",

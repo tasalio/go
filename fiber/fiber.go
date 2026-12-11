@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	tasalio "github.com/tasalio/go"
@@ -25,11 +26,18 @@ func New(client ...*tasalio.Client) fiber.Handler {
 		} else {
 			c = tasalio.Default()
 		}
+		defer func() {
+			// fasthttp recovers no panic: without Fiber's recover middleware the process ends, so the report goes first.
+			if p := recover(); p != nil {
+				c.Flush(2 * time.Second)
+				panic(p)
+			}
+		}()
 		// Fiber's strings live in a buffer the next request reuses, so what the scope keeps is copied.
-		r := &http.Request{Method: f.Method(), Host: string(f.RequestCtx().Host()), URL: &url.URL{Path: strings.Clone(f.Path())}, Header: http.Header{}}
+		r := &http.Request{Method: strings.Clone(f.Method()), Host: string(f.RequestCtx().Host()), URL: &url.URL{Path: strings.Clone(f.Path())}, Header: http.Header{}}
 		for name, values := range f.GetReqHeaders() {
 			for _, value := range values {
-				r.Header.Add(name, strings.Clone(value))
+				r.Header.Add(strings.Clone(name), strings.Clone(value))
 			}
 		}
 		c.Serve(r.WithContext(f.Context()), func() string { return f.Route().Path }, func(r *http.Request) int {

@@ -32,6 +32,7 @@ func Flush(timeout time.Duration) bool
 func FlushWithContext(ctx context.Context) bool
 func Go(ctx context.Context, fn func(context.Context))
 func Identify(ctx context.Context, userID string, set, setOnce map[string]any, call ...Call)
+func Inject(ctx context.Context) map[string]string
 func Middleware(next http.Handler) http.Handler
 func Ptr[T any](v T) *T
     Ptr returns a pointer to v, for the pointer fields of Options.
@@ -43,6 +44,7 @@ func Recover(ctx context.Context)
 func Register(ctx context.Context, props map[string]any)
 func Reset(ctx context.Context)
 func RoundTripper(base http.RoundTripper) http.RoundTripper
+func ScopeFromHeaders(ctx context.Context, headers map[string]string) context.Context
 func ScopeFromRequest(r *http.Request) context.Context
 func SetContext(ctx context.Context, name string, value any)
 func SetTag(ctx context.Context, key, value string)
@@ -99,7 +101,7 @@ func Default() *Client
 
 func Init(o Options) *Client
     Init builds the default client the package-level functions use. A second
-    Init warns and returns the first client.
+    Init warns and returns the first client, unless that one was closed.
 
 func New(o Options) (c *Client)
     New builds a client. It never fails: without a key it logs one error and
@@ -149,6 +151,10 @@ func (c *Client) Identify(ctx context.Context, userID string, set, setOnce map[s
 func (c *Client) Identity(ctx context.Context) (userID, deviceID, sessionID string)
     Identity is the user, device and session of the scope in ctx.
 
+func (c *Client) Inject(ctx context.Context) map[string]string
+    Inject is the trace and identity of ctx's unit of work as traceparent and
+    baggage, for a job or message to carry to ScopeFromHeaders.
+
 func (c *Client) Logger() *slog.Logger
     Logger is a *slog.Logger that writes to Tasalio only.
 
@@ -180,6 +186,10 @@ func (c *Client) ScheduledJob(ctx context.Context, name, handle string, every ti
     name made a handle. A job that runs more often than once a minute (every)
     is not checked in, with a warning: a minute is the shortest schedule a
     heartbeat has.
+
+func (c *Client) ScopeFromHeaders(ctx context.Context, headers map[string]string) context.Context
+    ScopeFromHeaders starts a fresh unit of work, such as a job, that continues
+    the trace and identity Inject wrote into headers where it was queued.
 
 func (c *Client) ScopeFromRequest(r *http.Request) context.Context
     ScopeFromRequest starts a fresh unit of work for an incoming request,
@@ -302,7 +312,7 @@ type Options struct {
 	RequestTimeoutMs  int // One deadline for a whole request. Default 10000
 	ShutdownTimeoutMs int // Default 2000
 
-	HandleSignals *bool         // TASALIO_HANDLE_SIGNALS. Flush on SIGTERM and SIGINT, then end as the signal would have. Default true
+	HandleSignals *bool         // TASALIO_HANDLE_SIGNALS. Flush on SIGTERM and SIGINT, then end as the signal would have. Default true on unix; elsewhere no handler is installed
 	Heartbeats    HeartbeatMode // TASALIO_HEARTBEATS (true, false or all). Default on, and off when Environment is development, dev, local, test or testing
 
 	SendDefaultPii     bool
@@ -459,15 +469,21 @@ func Core(client ...*tasalio.Client) zapcore.Core
 package tasaliozerolog // import "github.com/tasalio/go/zerolog"
 
 Package tasaliozerolog sends zerolog logs to Tasalio:
-zerolog.New(zerolog.MultiLevelWriter(os.Stderr, tasaliozerolog.Writer())).
+zerolog.New(zerolog.MultiLevelWriter(os.Stderr,
+tasaliozerolog.Writer())).Hook(tasaliozerolog.Hook()).
 
 FUNCTIONS
 
+func Hook(client ...*tasalio.Client) zerolog.Hook
+    Hook adds the trace and identity of a line's context, given with Ctx(ctx),
+    as the fields trace_id, span_id, user.id, device.id and session.id: zerolog
+    shows a context to hooks only.
+
 func Writer(client ...*tasalio.Client) zerolog.LevelWriter
     Writer sends records at the client's LogLevel (default Info) and above to
-    Tasalio as logs; an error-level record with an "error" field is also sent as
-    an error. zerolog hands writers no context, so these records carry no trace
-    or person. Without a client it uses tasalio.Default().
+    Tasalio as logs; an error-level record with an "error" field is also sent
+    as an error. A line with the fields Hook adds belongs to their trace and
+    person. Without a client it uses tasalio.Default().
 
 == github.com/tasalio/go/cron
 package tasaliocron // import "github.com/tasalio/go/cron"
