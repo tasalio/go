@@ -15,6 +15,8 @@ github.com/stretchr/testify v1.9.0 h1:HtqpIVDClZ4nwg75+f6Lvsy/wHu+3BoSGCbBAcpTsT
 github.com/stretchr/testify v1.9.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=
 github.com/tasalio/go v0.4.0 h1:KhX9gzyGgs/yUY5BC4oF2lTh5nqqyMpXjWcvPPuuecU=
 github.com/tasalio/go v0.4.0/go.mod h1:FIjCQPD3Tt8RYThMLf9aYHRgkYC+J7N6KlXzJAPQwH8=
+github.com/tasalio/go v0.5.0 h1:sQYb6o26hifoxzQXu4PBJTod9t3Kcb9BN09fpnbd7xI=
+github.com/tasalio/go v0.5.0/go.mod h1:FIjCQPD3Tt8RYThMLf9aYHRgkYC+J7N6KlXzJAPQwH8=
 go.opentelemetry.io/otel v1.30.0 h1:F2t8sK4qf1fAmY9ua4ohFS/K+FUuOPemHUIXHtktrts=
 go.opentelemetry.io/otel v1.30.0/go.mod h1:tFw4Br9b7fOS+uEao81PJjVMjW/5fvNCbpsDIXqP0pc=
 go.opentelemetry.io/otel/metric v1.30.0 h1:4xNulvn9gjzo4hjg+wzIKG7iNFEaBMX00Qd4QIZs7+w=
