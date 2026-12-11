@@ -240,10 +240,11 @@ func (c *Client) Unregister(ctx context.Context, key string)
 func (c *Client) UnsetTraits(ctx context.Context, keys ...string)
     UnsetTraits removes traits of the current scope's user.
 
-func (c *Client) UseTraceContext(fn func(context.Context) (traceID, spanID string, ok bool))
-    UseTraceContext makes errors and logs take their trace from fn, such as an
-    OpenTelemetry span in ctx, and stops the built-in tracer from sending spans.
-    The otel module calls it.
+func (c *Client) UseTraceContext(fn func(context.Context) (traceID, spanID string, sampled, ok bool))
+    UseTraceContext makes errors, logs, events, check-ins and propagated headers
+    take their trace, span and sampled flag from fn, such as an OpenTelemetry
+    span in ctx, and stops the built-in tracer from sending spans. The otel
+    module calls it.
 
 func (c *Client) WithHeartbeat(ctx context.Context, handle string, fn func(context.Context) error, opts ...CheckInOptions) (err error)
     WithHeartbeat sends start, runs fn as a unit of work, then sends ok,
@@ -445,10 +446,12 @@ FUNCTIONS
 func Register(tp *sdktrace.TracerProvider, client ...*tasalio.Client)
     Register adds Tasalio's span processor to tp: every span gets user.id,
     device.id and session.id from the Tasalio scope in its context, and every
-    sampled span is sent through the client. Errors and logs then carry
-    OpenTelemetry's trace ids, and the built-in tracer stops sending spans of
-    its own. Put tasalio.Middleware outside otelhttp so the scope exists when
-    the server span starts. Without a client it uses tasalio.Default().
+    sampled span is sent through the client. Errors, logs, events, check-ins and
+    outgoing traceparent headers then carry the trace id, span id and sampled
+    flag of the OpenTelemetry span in their context, and the built-in tracer
+    stops sending spans of its own. Put tasalio.Middleware outside otelhttp
+    so the scope exists when the server span starts. Without a client it uses
+    tasalio.Default().
 
 == github.com/tasalio/go/zap
 package tasaliozap // import "github.com/tasalio/go/zap"

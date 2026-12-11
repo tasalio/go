@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- OTel mode: errors, logs, events, check-ins, `Inject` and outgoing `traceparent` take the trace id, span id and sampled flag of the active OpenTelemetry span; before, the flag was always `00` and outgoing requests carried the SDK's own trace id. `UseTraceContext`'s function also returns the sampled flag, so `otel` needs this core.
+
 ## 0.4.0
 
 Implements SDK spec 1.6.0.

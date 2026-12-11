@@ -78,3 +78,28 @@ func TestSpanURLsAreReduced(t *testing.T) {
 		}
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestPropagationTakesTraceSpanAndSampledFromTheOTelSpan(t *testing.T) {
+	c := tasalio.New(tasalio.Options{Key: "tsl_sk_x", Host: "https://ingest.test", Transport: record{}, TracePropagationTargets: []string{"api.test"}})
+	tp := sdktrace.NewTracerProvider()
+	Register(tp, c)
+	ctx, span := tp.Tracer("test").Start(c.ScopeFromRequest(httptest.NewRequest("GET", "/", nil)), "work")
+	defer span.End()
+	want := "00-" + span.SpanContext().TraceID().String() + "-" + span.SpanContext().SpanID().String() + "-01"
+	var sent string
+	client := http.Client{Transport: c.RoundTripper(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		sent = req.Header.Get("traceparent")
+		return &http.Response{StatusCode: 200, Body: http.NoBody, Header: http.Header{}}, nil
+	}))}
+	req, _ := http.NewRequestWithContext(ctx, "GET", "https://api.test/x", nil)
+	if res, err := client.Do(req); err == nil {
+		res.Body.Close()
+	}
+	if got := c.Inject(ctx)["traceparent"]; got != want || sent != want {
+		t.Errorf("Inject %s and outgoing %s, want %s", got, sent, want)
+	}
+}

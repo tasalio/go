@@ -43,7 +43,7 @@ type Client struct {
 	configLoaded                  chan struct{}
 	configOnce                    sync.Once
 	configAt                      time.Time
-	external                      atomic.Pointer[func(context.Context) (string, string, bool)]
+	external                      atomic.Pointer[func(context.Context) (string, string, bool, bool)]
 
 	q         *sender
 	wake      chan struct{}

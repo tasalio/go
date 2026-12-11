@@ -47,8 +47,8 @@ func (c *Client) traceOf(ctx context.Context) (trace, spanID string, sampled boo
 		return "", "", false
 	}
 	if fn := c.external.Load(); fn != nil {
-		if t, s, ok := (*fn)(ctx); ok {
-			return t, s, false
+		if t, s, sampled, ok := (*fn)(ctx); ok {
+			return t, s, sampled
 		}
 	}
 	if sp, ok := ctx.Value(spanKey{c}).(*span); ok {
@@ -148,9 +148,10 @@ func (c *Client) SendSpan(d SpanData) {
 	c.queueSpan(item)
 }
 
-// UseTraceContext makes errors and logs take their trace from fn, such as an OpenTelemetry span
-// in ctx, and stops the built-in tracer from sending spans. The otel module calls it.
-func (c *Client) UseTraceContext(fn func(context.Context) (traceID, spanID string, ok bool)) {
+// UseTraceContext makes errors, logs, events, check-ins and propagated headers take their trace,
+// span and sampled flag from fn, such as an OpenTelemetry span in ctx, and stops the built-in
+// tracer from sending spans. The otel module calls it.
+func (c *Client) UseTraceContext(fn func(context.Context) (traceID, spanID string, sampled, ok bool)) {
 	if fn != nil {
 		c.external.Store(&fn)
 	}
@@ -512,12 +513,9 @@ func (t *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		sp.attrs["http.request.method"], sp.attrs["url.full"], sp.attrs["server.address"] = req.Method, reduceURL(req.URL.String()), req.URL.Hostname()
 		if c.propagates(req.URL.String(), req.URL.Hostname()) {
 			req = req.Clone(ctx)
-			flags := "00"
-			if sp.recording {
-				flags = "01"
-			}
 			if len(values(req.Header, "traceparent")) == 0 {
-				req.Header.Set("traceparent", "00-"+sp.traceID+"-"+sp.spanID+"-"+flags)
+				trace, id, sampled := c.traceOf(context.WithValue(ctx, spanKey{c}, sp))
+				req.Header.Set("traceparent", "00-"+trace+"-"+id+map[bool]string{true: "-01", false: "-00"}[sampled])
 			}
 			if bag := c.baggage(ctx, values(req.Header, "baggage")); bag != "" {
 				delete(req.Header, "baggage")
