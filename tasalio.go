@@ -19,7 +19,7 @@ import (
 )
 
 // Version is the SDK version sent as $lib_version.
-const Version = "0.3.1"
+const Version = "0.4.0"
 
 const (
 	lib         = "tasalio-go"
